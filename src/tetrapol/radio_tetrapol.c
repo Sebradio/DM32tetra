@@ -31,10 +31,8 @@ static volatile uint32_t head, tail;
 static volatile uint32_t pcm_head, pcm_tail;
 static volatile bool running;
 static volatile bool req_on;
-static volatile uint32_t cur_hz = HZ_START;
+static volatile uint32_t cur_hz = HZ_START, home_hz = HZ_START;
 static TaskHandle_t tp_task;
-static StaticTask_t tp_tcb;
-static StackType_t tp_stack[TASK_STACK];
 
 static void on_audio(const int16_t pcm[TETRAPOL_FRAME_SAMPLES])
 {
@@ -49,8 +47,9 @@ static void on_audio(const int16_t pcm[TETRAPOL_FRAME_SAMPLES])
     }
 }
 
-static void on_wide_rx(void *ctx, const int16_t *samples, size_t count)
+static void on_wide_rx(const int16_t *samples, uint16_t count, bool gap, void *ctx)
 {
+    (void)gap;
     (void)ctx;
     if (!mem || !running)
         return;
@@ -74,12 +73,12 @@ static void tetrapol_worker(void *arg)
                 blk[i] = mem->ring[tail];
                 tail = (tail + 1u) & (RING - 1u);
             }
-            tetrapol_processSamples(blk, BLOCK, hal_time_ms());
+            tetrapol_processSamples(blk, BLOCK, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
 
             tetrapolFollowReq_t req;
             if (tetrapol_takeFollowReq(&req)) {
                 if (req.returnHome) {
-                    cur_hz = tetrapol_getHomeFreqHz();
+                    cur_hz = home_hz;
                     tetrapol_retuneReset(cur_hz, -1, false);
                 } else if (req.active && req.targetFreqHz != 0u) {
                     cur_hz = req.targetFreqHz;
@@ -103,7 +102,7 @@ bool radio_tetrapol_begin(uint32_t hz)
     memset(mem, 0, sizeof(tp_mem_t));
     head = tail = 0;
     pcm_head = pcm_tail = 0;
-    cur_hz = hz ? hz : HZ_START;
+    cur_hz = home_hz = hz ? hz : HZ_START;
 
     tetrapol_init();
     tetrapol_reset(cur_hz);
@@ -111,9 +110,9 @@ bool radio_tetrapol_begin(uint32_t hz)
 
     running = true;
     req_on = true;
-    tp_task = xTaskCreateStatic(tetrapol_worker, "tetrapol", TASK_STACK, NULL, TASK_PRIO, tp_stack, &tp_tcb);
-    if (board_baseband() && board_baseband()->rx_wide_start)
-        board_baseband()->rx_wide_start(on_wide_rx, NULL);
+    xTaskCreate(tetrapol_worker, "tetrapol", TASK_STACK, NULL, TASK_PRIO, &tp_task);
+    if (board.baseband && board.baseband->rx_wide_start)
+        board.baseband->rx_wide_start(on_wide_rx, NULL);
     return true;
 }
 
@@ -121,7 +120,7 @@ void radio_tetrapol_select(uint32_t hz)
 {
     if (!hz)
         return;
-    cur_hz = hz;
+    cur_hz = home_hz = hz;
     if (running)
         tetrapol_reset(hz);
 }
@@ -132,8 +131,8 @@ void radio_tetrapol_end(void)
         return;
     running = false;
     req_on = false;
-    if (board_baseband() && board_baseband()->rx_wide_stop)
-        board_baseband()->rx_wide_stop();
+    if (board.baseband && board.baseband->rx_wide_start)
+        board.baseband->rx_wide_start(NULL, NULL);
     vTaskDelay(pdMS_TO_TICKS(20));
     if (mem) {
         vPortFree(mem);
@@ -146,8 +145,8 @@ bool radio_tetrapol_streaming(void) { return running && pcm_head != pcm_tail; }
 uint32_t radio_tetrapol_hz(void) { return cur_hz; }
 bool radio_tetrapol_requested(void) { return req_on; }
 
-void radio_tetrapol_set_follow(bool en) { tetrapol_setFollowEnabled(en); }
-void radio_tetrapol_set_skip_enc(bool en) { tetrapol_setSkipEncrypted(en); }
+void radio_tetrapol_set_follow(bool en) { tetrapol_setFollow(en); }
+void radio_tetrapol_set_skip_enc(bool en) { tetrapol_setSkipEnc(en); }
 void radio_tetrapol_set_band_plan(uint8_t plan) { tetrapol_setBandPlan(plan); }
 void radio_tetrapol_get_status(tetrapolStatus_t *st)
 {
