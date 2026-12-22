@@ -548,6 +548,7 @@ def main():
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	ap.add_argument('--tetra', action='store_true', help='experimental receive-only TETRA, English and Spanish')
+	ap.add_argument('--tetrapol', action='store_true', help='experimental receive-only TETRAPOL (ported from C62), French')
 	ap.add_argument('--tetra-board', choices=('dm32', 'dm1801pro'), default='dm32',
 	                help='select the handheld for --tetra')
 	args = ap.parse_args()
@@ -560,6 +561,11 @@ def main():
 		if args.tree and args.tree.resolve() in {
 		        (ROOT / 'build' / name).resolve() for name in ('tetra', 'tetra-dm1801pro', 'current', 'p25-phase2')}:
 			ap.error('--modem-free needs a dedicated build tree')
+	if args.tetrapol:
+		if args.tetra:
+			ap.error('--tetrapol and --tetra are separate profiles')
+		if args.tree is None:
+			args.tree = ROOT / 'build' / 'tetrapol'
 	if args.tetra_board != 'dm32' and not args.tetra:
 		ap.error('--tetra-board requires --tetra')
 	if args.tetra:
@@ -740,8 +746,18 @@ def main():
 		run('python3', ROOT / 'tools/integrate_signal_tools.py', tree, cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-tests.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
+	if args.tetrapol:
+		tp_dst = tree / 'core' / 'tetrapol'
+		tp_dst.mkdir(parents=True, exist_ok=True)
+		for f in (ROOT / 'src' / 'tetrapol').glob('*'):
+			shutil.copy2(f, tp_dst / f.name)
+		version += '-tetrapol'
+		preset = 'custom'
+		options.update(TETRAPOL='y', NET_PPP='n', DMR_IP_GATEWAY='n', SATELLITE_TLE='n',
+		               LANG_FR='y', LANG_DEFAULT_FR='y')
 	if args.tetra:
-		patches = ['tetra-rx.patch', 'tetra-es.patch', 'tetra-channels.patch']
+		# tetra-connect-group: a group caller's D-CONNECT / D-TX-GRANTED no longer turns the group call into a private one
+		patches = ['tetra-rx.patch', 'tetra-connect-group.patch', 'tetra-es.patch', 'tetra-channels.patch']
 		if args.tetra_board == 'dm1801pro':
 			patches.append('tetra-dm1801pro.patch')
 		for patch in patches:
@@ -813,6 +829,15 @@ def main():
 	if 'repeaters' in extra:
 		options['REPEATER_LIST'] = 'y'
 	lto_options = ('LTO=1',) if args.lto or args.variant == 'full' else ()
+	if args.tetrapol:
+		tp_dst = tree / 'core' / 'tetrapol'
+		tp_dst.mkdir(parents=True, exist_ok=True)
+		for f in (ROOT / 'src' / 'tetrapol').glob('*'):
+			shutil.copy2(f, tp_dst / f.name)
+		version += '-tetrapol'
+		preset = 'custom'
+		options.update(TETRAPOL='y', NET_PPP='n', DMR_IP_GATEWAY='n', SATELLITE_TLE='n',
+		               LANG_FR='y', LANG_DEFAULT_FR='y')
 	if args.tetra:
 		# Leave the codec region untouched and keep every voice mode in this profile.
 		version += '-tetra'

@@ -1,0 +1,150 @@
+diff --git a/core/tetra/tetra_dl.c b/core/tetra/tetra_dl.c
+index 7e1f315..b27fdcb 100644
+--- a/core/tetra/tetra_dl.c
++++ b/core/tetra/tetra_dl.c
+@@ -155,7 +155,22 @@ static void sdu(tetra_dl_t *m, tetra_res_t *r, const uint8_t *b, unsigned q, uns
+ 			return;
+ 		q += q < end && tetra_get(b, q) ? 7 : 1;
+ 		r->party = party(b, q, end);
+-	} else if (r->pdu == TETRA_D_CONNECT || r->pdu == TETRA_D_TX_CEASED || r->pdu == TETRA_D_RELEASE) {
++	} else if (r->pdu == TETRA_D_CONNECT) {
++		if (q + 14 > end)
++			return;
++		r->call_id = (uint16_t)tetra_val(b, q, 14);
++		// 14.7.1.4: call time-out, hook method, simplex/duplex, transmission grant, its request permission and call
++		// ownership; then the type 2 elements: call priority, basic service information
++		q += 24;
++		if (q < end && tetra_get(b, q++)) {
++			if (q < end && tetra_get(b, q++))
++				q += 4;			// call priority
++			if (q + 9 <= end && tetra_get(b, q)) {
++				r->service = (uint8_t)tetra_val(b, q + 1, 8);
++				r->has_service = true;
++			}
++		}
++	} else if (r->pdu == TETRA_D_TX_CEASED || r->pdu == TETRA_D_RELEASE) {
+ 		if (q + 14 <= end)
+ 			r->call_id = (uint16_t)tetra_val(b, q, 14);
+ 	}
+diff --git a/core/tetra/tetra_dl.h b/core/tetra/tetra_dl.h
+index 05af8ce..6c476dc 100644
+--- a/core/tetra/tetra_dl.h
++++ b/core/tetra/tetra_dl.h
+@@ -32,6 +32,7 @@ typedef struct {
+ 	uint8_t service;		// D-SETUP: basic service; bit 4 end-to-end encryption
+ 	uint8_t tn;			// timeslot it came on, 0 not known
+ 	bool alloc;
++	bool has_service;		// D-CONNECT: service was sent (an optional element there)
+ } tetra_res_t;
+ 
+ typedef struct {
+diff --git a/core/tetra/tetra_follow.c b/core/tetra/tetra_follow.c
+index 0b12aec..f2efd3a 100644
+--- a/core/tetra/tetra_follow.c
++++ b/core/tetra/tetra_follow.c
+@@ -192,6 +192,19 @@ void tetra_follow_res(void *follow, const tetra_res_t *r)
+ 		return;
+ 	}
+ 	c = call_of(f, r->usage_marker);
++	// D-CONNECT and D-TX-GRANTED go to the talker's own number, for a group call as for an individual one
++	// (14.5.1.1.1). On a marker a group's D-SETUP already holds they say who talks, not that another call took it
++	if (c && c->ssi && c->ssi != r->ssi && !c->individual &&
++	    (r->pdu == TETRA_D_CONNECT || r->pdu == TETRA_D_TX_GRANTED)) {
++		c->party = r->ssi;
++		c->ms = f->now;
++		if (r->enc)
++			c->enc = true;
++		goto heard;
++	}
++	// The caller's D-CONNECT of a group call, read before the group's D-SETUP: that one names the call
++	if (r->pdu == TETRA_D_CONNECT && r->has_service && (r->service & 0x0Cu) != 0)
++		return;
+ 	fresh = !c || c->ssi != r->ssi;
+ 	if (!c) {
+ 		c = &f->call[0];		// a free entry, else the one quiet for longest
+@@ -217,8 +230,12 @@ void tetra_follow_res(void *follow, const tetra_res_t *r)
+ 	if (r->pdu == TETRA_D_SETUP) {
+ 		service(c, r->service);
+ 	} else if (r->pdu == TETRA_D_CONNECT) {
+-		c->individual = true;		// only the caller of an individual call is sent one with a traffic channel
++		if (r->has_service)
++			service(c, r->service);
++		else if (fresh)
++			c->individual = true;	// no group's D-SETUP on this marker (yet): taken for a private call
+ 	}
++heard:
+ 	tetra_follow_learn(f, c);
+ 	if (f->state != TETRA_CAMPED || !r->alloc || !tetra_follow_wants(f, c))
+ 		return;
+diff --git a/tests/host/tetraFollowTest.c b/tests/host/tetraFollowTest.c
+index ddf800d..adf8dbd 100644
+--- a/tests/host/tetraFollowTest.c
++++ b/tests/host/tetraFollowTest.c
+@@ -268,9 +268,67 @@ static void testPrivate(void)
+ 	CHECK(!hears(5001, 20, TETRA_D_SETUP, 0, 5002), "off again");
+ }
+ 
++static bool held(uint32_t ssi)
++{
++	for (unsigned i = 0; i < TETRA_CALLS_MAX; i++)
++		if (f.call[i].um && f.call[i].ssi == ssi)
++			return true;
++	return false;
++}
++
++// A group call's caller is sent its own D-CONNECT, and a new talker its D-TX-GRANTED, on the group's marker
++static void testConnect(void)
++{
++	static const uint32_t one[1] = { 100 };
++	const tetra_call_t *c;
++
++	start();
++	on_air[A] = 1ull << 30;
++	call(100, 30, A, TETRA_D_SETUP, GROUP_VOICE, 0);
++	call(5001, 30, A, TETRA_D_CONNECT, 0, 0);
++	run(200);
++	c = tetra_follow_playing(&f);
++	CHECK(f.play_um == 30 && c && c->ssi == 100 && !c->individual && c->party == 5001,
++	      "D-CONNECT after the group's D-SETUP: still the group, its caller talks");
++	call(5003, 30, A, TETRA_D_TX_GRANTED, 0, 0);
++	run(40);
++	c = tetra_follow_playing(&f);
++	CHECK(c && c->ssi == 100 && !c->individual && c->party == 5003, "D-TX-GRANTED: the next talker");
++	tetra_follow_groups(&f, one, 1);
++	run(40);
++	CHECK(f.play_um == 30, "a marked group: still heard");
++	on_air[A] = 0;
++	run(4000);
++	// The caller's copy read first, the service says group: the group's D-SETUP names the call
++	tetra_follow_groups(&f, NULL, 0);
++	on_air[A] = 1ull << 31;
++	{
++		tetra_res_t r = { .ssi = 5002, .usage_marker = 31, .addr_type = 6, .alloc = true, .carrier = A, .timeslots = 4,
++				  .pdu = TETRA_D_CONNECT, .service = GROUP_VOICE, .has_service = true };
++
++		tetra_follow_res(&f, &r);
++	}
++	CHECK(!held(5002), "a group's D-CONNECT isn't a private call");
++	call(200, 31, A, TETRA_D_SETUP, GROUP_VOICE, 5002);
++	run(200);
++	c = tetra_follow_playing(&f);
++	CHECK(f.play_um == 31 && c && c->ssi == 200 && !c->individual, "then the group");
++	on_air[A] = 0;
++	run(4000);
++	// A private call stays private: the called one's D-SETUP, then the caller's D-CONNECT
++	on_air[A] = 1ull << 32;
++	call(5001, 32, A, TETRA_D_SETUP, 0x00, 5002);
++	call(5002, 32, A, TETRA_D_CONNECT, 0, 0);
++	run(200);
++	CHECK(f.play_um == 0, "private calls off: not played");
++	on_air[A] = 0;
++	run(4000);
++}
++
+ int main(void)
+ {
+ 	testPrivate();
++	testConnect();
+ 	testGroups();
+ 	testFollow();
+ 	testRoam();
