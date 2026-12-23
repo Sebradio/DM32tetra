@@ -41,23 +41,40 @@ static volatile bool worker_done;
 static volatile bool req_on;
 static volatile bool streaming;
 static volatile bool stream_want;
+static volatile bool pending_retune;
+static volatile uint32_t pending_hz;
 static bool primed, routed;
 static volatile uint32_t cur_hz = HZ_START, home_hz = HZ_START;
 static TaskHandle_t tp_task;
 static SemaphoreHandle_t tp_lock;
 
+static void tp_mutex_lock(void)
+{
+    if (tp_lock != NULL)
+        xSemaphoreTake(tp_lock, portMAX_DELAY);
+}
+
+static void tp_mutex_unlock(void)
+{
+    if (tp_lock != NULL)
+        xSemaphoreGive(tp_lock);
+}
+
 static void retune_rf(uint32_t hz)
 {
     if (hz == 0u || board.radio == NULL || board.radio->rx == NULL)
         return;
+    /* Do not touch FD6818 from outside the worker; serialize with tp_lock */
     subtone_t none = { 0 };
+    tp_mutex_lock();
     (void)board.radio->rx(hz, RADIO_BW_12K5, &none);
+    tp_mutex_unlock();
 }
 
 static void on_audio(const int16_t pcm[TETRAPOL_FRAME_SAMPLES])
 {
     tp_mem_t *m = mem;
-    if (!m || !running)
+    if (!m || !running || pending_retune)
         return;
     uint32_t h = pcm_head;
     if (PCM_RING - (h - pcm_tail) < TETRAPOL_FRAME_SAMPLES)
@@ -84,7 +101,7 @@ static void audio_block(const int16_t *mic, int16_t *spk, void *ctx)
     if (primed && n < AUDIO_BLOCK_SAMPLES)
         primed = false;
 
-    if (m != NULL && primed) {
+    if (m != NULL && primed && !pending_retune) {
         for (uint32_t i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
             spk[i] = m->pcm[(t + i) & (PCM_RING - 1u)];
         }
@@ -106,7 +123,7 @@ static void on_wide_rx(const int16_t *samples, uint16_t count, bool gap, void *c
     (void)gap;
     (void)ctx;
     tp_mem_t *m = mem;
-    if (!m || !running)
+    if (!m || !running || pending_retune)
         return;
     wide_samples += count;
     uint16_t pk = 0u;
@@ -126,11 +143,40 @@ static void on_wide_rx(const int16_t *samples, uint16_t count, bool gap, void *c
     head = h;
 }
 
+static void do_worker_retune(uint32_t hz, int forced_scr, bool is_follow)
+{
+    /* Single-owner retune inside tetrapol_worker: never races with UI or decoder */
+    head = tail = 0;
+    pcm_head = pcm_tail = 0;
+    primed = false;
+    wide_samples = 0u;
+    wide_peak = 0u;
+
+    cur_hz = hz;
+    retune_rf(hz);
+
+    if (is_follow) {
+        tetrapol_retuneReset(hz, forced_scr, true);
+    } else {
+        tetrapol_reset(hz);
+    }
+}
+
 static void tetrapol_worker(void *arg)
 {
     (void)arg;
     int16_t blk[BLOCK];
     while (running) {
+        /* Handle UI-requested frequency change safely inside the worker task */
+        if (pending_retune) {
+            uint32_t hz = pending_hz;
+            home_hz = hz;
+            do_worker_retune(hz, -1, false);
+            pending_retune = false;
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+
         if (stream_want && !streaming && board.audio != NULL && board.audio->start != NULL) {
             streaming = board.audio->start(audio_block, NULL);
         }
@@ -149,15 +195,11 @@ static void tetrapol_worker(void *arg)
             tetrapol_processSamples(blk, BLOCK, (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
 
             tetrapolFollowReq_t req;
-            if (tetrapol_takeFollowReq(&req)) {
+            if (!pending_retune && tetrapol_takeFollowReq(&req)) {
                 if (req.returnHome) {
-                    cur_hz = home_hz;
-                    retune_rf(cur_hz);
-                    tetrapol_onReturnHome(cur_hz);
+                    do_worker_retune(home_hz, -1, false);
                 } else if (req.active && req.targetFreqHz != 0u) {
-                    cur_hz = req.targetFreqHz;
-                    retune_rf(cur_hz);
-                    tetrapol_retuneReset(cur_hz, req.hasScr ? (int)req.scr : -1, true);
+                    do_worker_retune(req.targetFreqHz, req.hasScr ? (int)req.scr : -1, true);
                 }
             }
         } else {
@@ -175,6 +217,8 @@ bool radio_tetrapol_begin(uint32_t hz)
     last_err = 0u;
     wide_samples = 0u;
     wide_peak = 0u;
+    pending_retune = false;
+    pending_hz = 0u;
     if (board.baseband == NULL || board.baseband->rx_wide_start == NULL) {
         last_err = 1u;
         return false;
@@ -198,8 +242,7 @@ bool radio_tetrapol_begin(uint32_t hz)
     tetrapol_reset(cur_hz);
     tetrapol_setAudioCallback(on_audio);
 
-    /* Critical: HR_C7000 air_take() ONLY succeeds in RADIO_MODE_DMR (digital mode)
-     * with no FM receive copy (APRS) active! */
+    /* Ensure HR_C7000 is in digital mode so air_take() succeeds */
     if (board.radio != NULL && board.radio->set_mode != NULL) {
         board.radio->set_mode(RADIO_MODE_DMR);
     }
@@ -226,15 +269,12 @@ bool radio_tetrapol_begin(uint32_t hz)
 
 void radio_tetrapol_select(uint32_t hz)
 {
-    if (!hz)
+    if (hz < 100000000u || hz > 1000000000u)
         return;
-    cur_hz = home_hz = hz;
-    if (running) {
-        pcm_head = pcm_tail = 0;
-        primed = false;
-        retune_rf(hz);
-        tetrapol_reset(hz);
-    }
+    /* Defer actual FD6818 retune + decoder reset to tetrapol_worker (crash-free!) */
+    pending_hz = hz;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    pending_retune = true;
 }
 
 void radio_tetrapol_end(void)
@@ -242,6 +282,7 @@ void radio_tetrapol_end(void)
     if (!running)
         return;
     req_on = false;
+    pending_retune = false;
     if (streaming && board.audio != NULL) {
         if (board.audio->stop != NULL)
             board.audio->stop();
