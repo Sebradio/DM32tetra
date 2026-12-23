@@ -30,8 +30,8 @@
 #define PCM_PRIME       (4u * TETRAPOL_FRAME_SAMPLES) /* 80 ms prebuffer */
 #define IN_PER_CHUNK    8u                  /* 8 samples @ 8 kHz -> 32 @ 32 kHz */
 #define PROMPT_CHUNK    32u                 /* C7_PROMPT_CHUNK (1 ms at 32 kHz) */
-#define SETTLE_US       60u                 /* scaled settle for 32 kHz FIFO */
-#define POLL_US         250u                /* poll interval while playing */
+#define SETTLE_US       200u                /* HRC_PROMPT_SETTLE_US (min 100 us measured) */
+#define POLL_US         200u                /* poll interval while playing */
 #define IDLE_POLL_US    2000u               /* poll interval while waiting */
 #define HANG_CHUNKS     200u                /* 200 ms silence hang time */
 #define TASK_STACK      896u                /* 3584 B (stack-check verified) */

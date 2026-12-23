@@ -1,0 +1,11 @@
+﻿{
+    "format":  "rfoundry-release/1",
+    "board":  "dm32",
+    "version":  "v1.0.10-tetrapol",
+    "git":  "487a0ba",
+    "file":  "rfoundry-dm32-v1.0.10-tetrapol.bin",
+    "size":  851908,
+    "sha256":  "b67330f622f141ef18ade8f0e72983c668e373d3b7804eb100608aebcfb543b9",
+    "address":  "0x0300C000",
+    "notes":  "SETTLE_US=200us (HRC_PROMPT_SETTLE_US) and POLL_US=200us for clean C7_PROMPT_FIFO half-buffer writes at 32 kHz"
+}
