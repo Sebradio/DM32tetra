@@ -1,0 +1,11 @@
+﻿{
+    "format":  "rfoundry-release/1",
+    "board":  "dm32",
+    "version":  "v1.0.8-tetrapol",
+    "git":  "773a2c7",
+    "file":  "rfoundry-dm32-v1.0.8-tetrapol.bin",
+    "size":  851932,
+    "sha256":  "4f3eb442f615674a0b195b1855522022975684c27bbc71cfe38b1e7b18c16f59",
+    "address":  "0x0300C000",
+    "notes":  "4x linear upsampling (8 kHz -\u003e 32 kHz) for C7_PROMPT_FIFO fed by TIMER_PCM (IRQ_TIMER6), PCM_RING=2048, 200 ms hang time"
+}
