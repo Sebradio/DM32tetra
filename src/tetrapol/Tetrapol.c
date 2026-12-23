@@ -1350,7 +1350,7 @@ static void processPhyFrame(const uint8_t frData[TP_DATA_LEN], uint32_t nowMs)
          * instead of injecting harsh silence dropouts mid-word! */
         if (tp.status.voiceActive && !tp.status.encrypted && tp.voiceLostRun < 4u) {
             tp.voiceLostRun++;
-            int16_t pcm[TETRAPOL_FRAME_SAMPLES];
+            static int16_t pcm[TETRAPOL_FRAME_SAMPLES];
             tetrapol_rpcelpConceal(&tp.rpcelp, pcm, tp.voiceLostRun);
             tetrapolAudioCb_t cb = tpAudioCb;
             if (cb != NULL) {
@@ -1393,7 +1393,7 @@ static void processPhyFrame(const uint8_t frData[TP_DATA_LEN], uint32_t nowMs)
         memcpy(vbits, fr.bits + 1, 20);
         memcpy(vbits + 20, fr.bits + 26, 100);
 
-        int16_t pcm[TETRAPOL_FRAME_SAMPLES];
+        static int16_t pcm[TETRAPOL_FRAME_SAMPLES];
         tetrapol_rpcelpDecode(&tp.rpcelp, vbits, pcm);
 
         tetrapolAudioCb_t cb = tpAudioCb;

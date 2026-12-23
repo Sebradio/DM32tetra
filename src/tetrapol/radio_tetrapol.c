@@ -177,10 +177,6 @@ static void tetrapol_worker(void *arg)
             continue;
         }
 
-        if (stream_want && !streaming && board.audio != NULL && board.audio->start != NULL) {
-            streaming = board.audio->start(audio_block, NULL);
-        }
-
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         uint32_t avail = head - tail;
         if (avail >= BLOCK) {
@@ -251,6 +247,9 @@ bool radio_tetrapol_begin(uint32_t hz)
     mem = m;
     running = true;
     req_on = true;
+    if (board.audio != NULL && board.audio->start != NULL) {
+        streaming = board.audio->start(audio_block, NULL);
+    }
     if (xTaskCreate(tetrapol_worker, "tetrapol", TASK_STACK, NULL, TASK_PRIO, &tp_task) != pdPASS) {
         running = false;
         req_on = false;

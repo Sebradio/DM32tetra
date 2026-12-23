@@ -259,7 +259,7 @@ void tetrapol_rpcelpQ_decode(tetrapolRpcelpQ_t *st,
     if (st == NULL || voiceBits == NULL || pcmOut == NULL)
         return;
 
-    int32_t frameOut[TETRAPOL_FRAME_SAMPLES];
+    static int32_t frameOut[TETRAPOL_FRAME_SAMPLES]; /* off-stack: saves 640 B */
 
     /* Shift 2 previous frames left, zero newest 160-sample frame */
     memmove(st->tab, st->tab + 160, sizeof(int32_t) * 320u);
