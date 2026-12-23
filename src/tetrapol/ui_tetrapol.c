@@ -107,10 +107,17 @@ static void tp_draw(void)
 		snprintf(buf, sizeof buf, "ERR:%s  T:%lu", errs[dg.err < 5u ? dg.err : 0u], (unsigned long)st.tsduCount);
 		gfx_text(sm, 0, y, buf, ui_col.warn);
 	} else {
-		snprintf(buf, sizeof buf, "32k:%luk PK:%u PCM:%u",
-			 (unsigned long)(dg.wide_samples / 1000u),
-			 (unsigned)dg.wide_peak,
-			 (unsigned)dg.pcm_peak);
+		if (tp_audio) {
+			snprintf(buf, sizeof buf, "PK:%u PCM:%u F:%lu",
+				 (unsigned)dg.wide_peak,
+				 (unsigned)dg.pcm_peak,
+				 (unsigned long)dg.fifo_pushes);
+		} else {
+			snprintf(buf, sizeof buf, "32k:%luk PK:%u PCM:%u",
+				 (unsigned long)(dg.wide_samples / 1000u),
+				 (unsigned)dg.wide_peak,
+				 (unsigned)dg.pcm_peak);
+		}
 		gfx_text(sm, 0, y, buf, dg.wide_samples ? ui_col.rx : ui_col.warn);
 	}
 

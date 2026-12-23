@@ -1,0 +1,11 @@
+﻿{
+    "format":  "rfoundry-release/1",
+    "board":  "dm32",
+    "version":  "v1.0.7-tetrapol",
+    "git":  "51d4ce6",
+    "file":  "rfoundry-dm32-v1.0.7-tetrapol.bin",
+    "size":  851388,
+    "sha256":  "7ed9a85662a51943938576bdf89697ee42a20453f14d3f083ebee9b5397ff6d9",
+    "address":  "0x0300C000",
+    "notes":  "Direct C7_PROMPT_FIFO 8 kHz audio (no hrc_audio_pcm_start / IRQ_PCM_WR / TIMER_PCM / audio_task)"
+}
