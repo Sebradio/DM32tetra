@@ -1,0 +1,11 @@
+﻿{
+    "format":  "rfoundry-release/1",
+    "board":  "dm32",
+    "version":  "v1.0.6-tetrapol",
+    "git":  "532a88a",
+    "file":  "rfoundry-dm32-v1.0.6-tetrapol.bin",
+    "size":  851208,
+    "sha256":  "406a90e280919e72a488cade3414bdd8dae4db4695681b240ec11f8d49131d65",
+    "address":  "0x0300C000",
+    "notes":  "AUD:OFF by default, key 3 toggles AUD:ON/OFF, halved ring buffers (4096 B), live PCM peak diag"
+}

@@ -16,6 +16,7 @@
 static uint32_t tp_hz = 390000000u;
 static bool tp_follow = true;
 static bool tp_skip_enc = true;
+static bool tp_audio = false;
 static uint8_t tp_plan = TETRAPOL_PLAN_INPT_10K;
 
 static const char *const kPlanNames[TETRAPOL_PLAN_COUNT] = {
@@ -32,6 +33,7 @@ static void tp_enter(void)
 	const radio_view_t *v = ui_view();
 	if (v != NULL && v->ch.rx_hz >= 300000000u && v->ch.rx_hz <= 520000000u)
 		tp_hz = v->ch.rx_hz;
+	tp_audio = false;
 	radio_tetrapol_begin(tp_hz);
 	radio_tetrapol_set_follow(tp_follow);
 	radio_tetrapol_set_skip_enc(tp_skip_enc);
@@ -44,13 +46,14 @@ static void tp_draw(void)
 	int y, gap = sm->h + 2;
 	char buf[48];
 	tetrapolStatus_t st;
+	radio_tetrapol_diag_t dg;
 	radio_tetrapol_get_status(&st);
+	radio_tetrapol_get_diag(&dg);
 
 	gfx_clear(ui_col.bg);
 	y = ui_draw_top(ui_view(), &ui_st, "TETRAPOL",
 			st.synced ? "SYNC" : (st.following ? "TCH" : "RX")) + 2;
 
-	/* Frequency & active band plan */
 	uint32_t hz = st.activeFreqHz ? st.activeFreqHz : tp_hz;
 	snprintf(buf, sizeof buf, "%lu.%05lu MHz  %s",
 		 (unsigned long)(hz / 1000000u),
@@ -59,23 +62,20 @@ static void tp_draw(void)
 	gfx_text(sm, 0, y, buf, ui_col.fg);
 	y += gap;
 
-	/* Scrambling & mode badges */
-	snprintf(buf, sizeof buf, "SCR:%d  %s  %s",
+	snprintf(buf, sizeof buf, "SCR:%d %s %s",
 		 (int)st.scr,
-		 tp_follow ? "SUIVI:ON" : "SUIVI:OFF",
-		 tp_skip_enc ? "CHIF:MUTE" : "CHIF:ON");
-	gfx_text(sm, 0, y, buf, st.synced ? ui_col.rx : ui_col.dim);
+		 tp_follow ? "SUIV:ON" : "SUIV:OFF",
+		 tp_audio ? "AUD:ON" : "AUD:OFF");
+	gfx_text(sm, 0, y, buf, tp_audio ? ui_col.rx : ui_col.dim);
 	y += gap;
 
-	/* Active group / channel */
-	snprintf(buf, sizeof buf, "GRP:%u  CH:%u  %s",
+	snprintf(buf, sizeof buf, "GRP:%u CH:%u %s",
 		 (unsigned)st.activeGroup,
 		 (unsigned)st.activeChannel,
 		 st.encrypted ? "CHIFFRE" : (st.voiceActive ? "VOIX" : "VEILLE"));
 	gfx_text(sm, 0, y, buf, st.encrypted ? ui_col.warn : (st.voiceActive ? ui_col.rx : ui_col.fg));
 	y += gap;
 
-	/* Caller / INPT ANTARES RFSI decoded */
 	if (st.lastCaller[0] != '\0') {
 		tetrapolRfsiInfo_t info;
 		if (tetrapol_decodeRfsi(st.lastCaller, &info) && info.valid) {
@@ -95,7 +95,6 @@ static void tp_draw(void)
 		y += gap;
 	}
 
-	/* Frame counters */
 	snprintf(buf, sizeof buf, "OK:%lu BAD:%lu V:%lu",
 		 (unsigned long)st.goodFrames,
 		 (unsigned long)st.badFrames,
@@ -103,21 +102,19 @@ static void tp_draw(void)
 	gfx_text(sm, 0, y, buf, ui_col.dim);
 	y += gap;
 
-	radio_tetrapol_diag_t dg;
-	radio_tetrapol_get_diag(&dg);
 	if (dg.err != 0u) {
 		static const char *const errs[5] = { "OK", "NO_BB", "NO_MEM", "NO_WIDE", "NO_TASK" };
-		snprintf(buf, sizeof buf, "ERR:%s  TSDU:%lu", errs[dg.err < 5u ? dg.err : 0u], (unsigned long)st.tsduCount);
+		snprintf(buf, sizeof buf, "ERR:%s  T:%lu", errs[dg.err < 5u ? dg.err : 0u], (unsigned long)st.tsduCount);
 		gfx_text(sm, 0, y, buf, ui_col.warn);
 	} else {
-		snprintf(buf, sizeof buf, "32k:%luk PK:%u T:%lu",
+		snprintf(buf, sizeof buf, "32k:%luk PK:%u PCM:%u",
 			 (unsigned long)(dg.wide_samples / 1000u),
 			 (unsigned)dg.wide_peak,
-			 (unsigned long)st.tsduCount);
+			 (unsigned)dg.pcm_peak);
 		gfx_text(sm, 0, y, buf, dg.wide_samples ? ui_col.rx : ui_col.warn);
 	}
 
-	ui_draw_hint("U/D:Freq OK:Suivi 1:Plan 2:Chif", false);
+	ui_draw_hint("U/D:Fr OK:Suiv 1:Pl 2:Ch 3:Aud", false);
 }
 
 static bool tp_key(const input_event_t *ev)
@@ -149,6 +146,12 @@ static bool tp_key(const input_event_t *ev)
 	if (ev->action == ACT_DIGIT_2) {
 		tp_skip_enc = !tp_skip_enc;
 		radio_tetrapol_set_skip_enc(tp_skip_enc);
+		ui_dirty();
+		return true;
+	}
+	if (ev->action == ACT_DIGIT_3) {
+		tp_audio = !tp_audio;
+		radio_tetrapol_set_audio(tp_audio);
 		ui_dirty();
 		return true;
 	}

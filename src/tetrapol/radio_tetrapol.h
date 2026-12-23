@@ -12,8 +12,10 @@
 typedef struct {
     uint32_t wide_samples;   /* total 32 kHz samples received from HR_C7000 */
     uint16_t wide_peak;      /* recent peak absolute sample amplitude */
+    uint16_t pcm_peak;       /* peak decoded RP-CELP sample */
     uint8_t  err;            /* 0=OK, 1=NO_BB, 2=NO_MEM, 3=WIDE_FAIL, 4=NO_TASK */
     bool     running;
+    bool     audio_en;
 } radio_tetrapol_diag_t;
 
 bool radio_tetrapol_begin(uint32_t hz);
@@ -26,6 +28,7 @@ uint32_t radio_tetrapol_hz(void);
 void radio_tetrapol_set_follow(bool en);
 void radio_tetrapol_set_skip_enc(bool en);
 void radio_tetrapol_set_band_plan(uint8_t plan);
+void radio_tetrapol_set_audio(bool en);
 void radio_tetrapol_get_status(tetrapolStatus_t *st);
 void radio_tetrapol_get_diag(radio_tetrapol_diag_t *d);
 

@@ -17,9 +17,9 @@
 #include "tetrapol/radio_tetrapol.h"
 #include "tetrapol/Tetrapol.h"
 
-#define WIDE_RING       2048u               /* 64 ms at 32 kHz (power of 2) */
+#define WIDE_RING       1024u               /* 32 ms at 32 kHz (power of 2) */
 #define BLOCK           128u                /* 4 ms at 32 kHz (32 bits) */
-#define PCM_RING        2048u               /* 256 ms at 8 kHz (power of 2) */
+#define PCM_RING        1024u               /* 128 ms at 8 kHz (power of 2) */
 #define PCM_PRIME       (3u * TETRAPOL_FRAME_SAMPLES) /* 60 ms prebuffer */
 #define TASK_STACK      896u                /* 3584 B (stack-check verified) */
 #define TASK_PRIO       4
@@ -35,12 +35,14 @@ static volatile uint32_t head, tail;
 static volatile uint32_t pcm_head, pcm_tail;
 static volatile uint32_t wide_samples;
 static volatile uint16_t wide_peak;
+static volatile uint16_t last_pcm_peak;
 static volatile uint8_t  last_err;
 static volatile bool running;
 static volatile bool worker_done;
 static volatile bool req_on;
+static volatile bool audio_en;
+static volatile bool audio_dirty;
 static volatile bool streaming;
-static volatile bool stream_want;
 static volatile bool pending_retune;
 static volatile uint32_t pending_hz;
 static bool primed, routed;
@@ -64,7 +66,6 @@ static void retune_rf(uint32_t hz)
 {
     if (hz == 0u || board.radio == NULL || board.radio->rx == NULL)
         return;
-    /* Do not touch FD6818 from outside the worker; serialize with tp_lock */
     subtone_t none = { 0 };
     tp_mutex_lock();
     (void)board.radio->rx(hz, RADIO_BW_12K5, &none);
@@ -76,6 +77,16 @@ static void on_audio(const int16_t pcm[TETRAPOL_FRAME_SAMPLES])
     tp_mem_t *m = mem;
     if (!m || !running || pending_retune)
         return;
+    uint16_t pk = 0u;
+    for (uint32_t i = 0; i < TETRAPOL_FRAME_SAMPLES; i++) {
+        int32_t s = pcm[i];
+        uint16_t a = (uint16_t)(s < 0 ? -s : s);
+        if (a > pk)
+            pk = a;
+    }
+    last_pcm_peak = pk;
+    if (!audio_en)
+        return;
     uint32_t h = pcm_head;
     if (PCM_RING - (h - pcm_tail) < TETRAPOL_FRAME_SAMPLES)
         return;
@@ -84,7 +95,6 @@ static void on_audio(const int16_t pcm[TETRAPOL_FRAME_SAMPLES])
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     pcm_head = h + TETRAPOL_FRAME_SAMPLES;
-    stream_want = true;
 }
 
 static void audio_block(const int16_t *mic, int16_t *spk, void *ctx)
@@ -101,7 +111,7 @@ static void audio_block(const int16_t *mic, int16_t *spk, void *ctx)
     if (primed && n < AUDIO_BLOCK_SAMPLES)
         primed = false;
 
-    if (m != NULL && primed && !pending_retune) {
+    if (m != NULL && primed && audio_en && !pending_retune) {
         for (uint32_t i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
             spk[i] = m->pcm[(t + i) & (PCM_RING - 1u)];
         }
@@ -145,12 +155,12 @@ static void on_wide_rx(const int16_t *samples, uint16_t count, bool gap, void *c
 
 static void do_worker_retune(uint32_t hz, int forced_scr, bool is_follow)
 {
-    /* Single-owner retune inside tetrapol_worker: never races with UI or decoder */
     head = tail = 0;
     pcm_head = pcm_tail = 0;
     primed = false;
     wide_samples = 0u;
     wide_peak = 0u;
+    last_pcm_peak = 0u;
 
     cur_hz = hz;
     retune_rf(hz);
@@ -166,12 +176,25 @@ static void tetrapol_worker(void *arg)
 {
     (void)arg;
     int16_t blk[BLOCK];
-    /* Start speaker PCM once at top of worker (empty 3584 B stack, never UI task) */
-    if (!streaming && board.audio != NULL && board.audio->start != NULL) {
-        streaming = board.audio->start(audio_block, NULL);
-    }
     while (running) {
-        /* Handle UI-requested frequency change safely inside the worker task */
+        /* Apply manual AUD:ON / AUD:OFF toggle safely on worker stack */
+        if (audio_dirty) {
+            audio_dirty = false;
+            if (audio_en && !streaming && board.audio != NULL && board.audio->start != NULL) {
+                pcm_head = pcm_tail = 0;
+                primed = false;
+                streaming = board.audio->start(audio_block, NULL);
+            } else if (!audio_en && streaming && board.audio != NULL) {
+                if (board.audio->stop != NULL)
+                    board.audio->stop();
+                if (board.audio->speaker_pcm != NULL)
+                    board.audio->speaker_pcm(false);
+                streaming = false;
+                routed = false;
+                primed = false;
+            }
+        }
+
         if (pending_retune) {
             uint32_t hz = pending_hz;
             home_hz = hz;
@@ -217,6 +240,9 @@ bool radio_tetrapol_begin(uint32_t hz)
     last_err = 0u;
     wide_samples = 0u;
     wide_peak = 0u;
+    last_pcm_peak = 0u;
+    audio_en = false;       /* SAFE DEFAULT: isolate audio_pcm from decoder */
+    audio_dirty = false;
     pending_retune = false;
     pending_hz = 0u;
     if (board.baseband == NULL || board.baseband->rx_wide_start == NULL) {
@@ -234,7 +260,7 @@ bool radio_tetrapol_begin(uint32_t hz)
     head = tail = 0;
     pcm_head = pcm_tail = 0;
     primed = routed = false;
-    streaming = stream_want = false;
+    streaming = false;
     worker_done = false;
     cur_hz = home_hz = hz ? hz : HZ_START;
 
@@ -242,7 +268,6 @@ bool radio_tetrapol_begin(uint32_t hz)
     tetrapol_reset(cur_hz);
     tetrapol_setAudioCallback(on_audio);
 
-    /* Ensure HR_C7000 is in digital mode so air_take() succeeds */
     if (board.radio != NULL && board.radio->set_mode != NULL) {
         board.radio->set_mode(RADIO_MODE_DMR);
     }
@@ -271,10 +296,15 @@ void radio_tetrapol_select(uint32_t hz)
 {
     if (hz < 100000000u || hz > 1000000000u)
         return;
-    /* Defer actual FD6818 retune + decoder reset to tetrapol_worker (crash-free!) */
     pending_hz = hz;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     pending_retune = true;
+}
+
+void radio_tetrapol_set_audio(bool en)
+{
+    audio_en = en;
+    audio_dirty = true;
 }
 
 void radio_tetrapol_end(void)
@@ -283,6 +313,7 @@ void radio_tetrapol_end(void)
         return;
     req_on = false;
     pending_retune = false;
+    audio_en = false;
     if (streaming && board.audio != NULL) {
         if (board.audio->stop != NULL)
             board.audio->stop();
@@ -324,7 +355,9 @@ void radio_tetrapol_get_diag(radio_tetrapol_diag_t *d)
         return;
     d->wide_samples = wide_samples;
     d->wide_peak    = wide_peak;
+    d->pcm_peak     = last_pcm_peak;
     d->err          = last_err;
     d->running      = running;
+    d->audio_en     = audio_en;
 }
 #endif // CONFIG_TETRAPOL
