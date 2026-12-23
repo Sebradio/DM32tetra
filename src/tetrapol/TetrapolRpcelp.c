@@ -1,63 +1,69 @@
 /*
- * SPDX-FileCopyrightText: Copyright 2020-2026 OpenRTX Contributors
- *
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
- * Native C (float, zero-malloc) TETRAPOL 6 kbps RP-CELP speech decoder,
- * adapted from the GPL open-source rp-celp project (TenGbps/rp-celp,
- * Parnoud/tetrapol-rpcelp).
+ * Fixed-point (integer-only, zero-float, zero-malloc) TETRAPOL 6 kbps
+ * RP-CELP speech decoder for C-SKY CK803S (no FPU).
  *
- * Input : 120 unpacked voice bits (voice1[0..19] followed by voice2[0..99])
- * Output: 160 signed 16-bit PCM samples at 8000 Hz (20 ms frame)
+ * Fixed-point scaling:
+ *   - Signal domain (tab, stVQ, frameOut): float * 6,400,000
+ *     so g2 = stoGain * 1e-5 becomes exactly stoGain * 64 (zero error).
+ *   - LAR, reflection coefficients, QBL, damping, FIR: Q15 (1.0 == 32768).
+ *   - AGC gain: Q20 (1.0 == 1048576).
  */
 
-#include "Tetrapol.h"
-
-#ifdef CONFIG_TETRAPOL
-
-#include <math.h>
+#include "tetrapol_rpcelp_q.h"
+#include <stddef.h>
 #include <string.h>
 
-static const float QBL[8] = {
-    0.30f, 0.45f, 0.60f, 0.74f, 0.86f, 0.98f, 1.14f, 1.23f
+/* Clamp internal signal to +/- 2^26 (equiv. to +/- 10.49 in float) */
+#define TP_SIG_CLAMP 67108864
+
+/* AGC bounds in Q20 corresponding to float [8000, 240000] / 6.4e6 */
+#define TP_AGC_INIT_Q20 13107u   /* 80000 / 6.4e6 * 2^20 */
+#define TP_AGC_MIN_Q20   1311u   /*  8000 / 6.4e6 * 2^20 */
+#define TP_AGC_MAX_Q20  39322u   /* 240000 / 6.4e6 * 2^20 */
+#define TP_AGC_IDLE_Q20 26214u   /* 160000 / 6.4e6 * 2^20 */
+#define TP_AGC_NOISE_FL    64    /* 1e-5 * 6.4e6 */
+
+/* QBL in Q15: {0.30, 0.45, 0.60, 0.74, 0.86, 0.98, 1.14, 1.23} */
+static const int32_t kQblQ15[8] = {
+     9830, 14746, 19661, 24248, 28180, 32113, 37356, 40305
 };
 
-static const float stoGain[32] = {
-    0.0f,    5.0f,    11.0f,   19.0f,   27.0f,   35.0f,   43.0f,   51.0f,
-    59.0f,   71.0f,   87.0f,   103.0f,  119.0f,  143.0f,  175.0f,  207.0f,
-    239.0f,  287.0f,  351.0f,  415.0f,  479.0f,  575.0f,  703.0f,  831.0f,
-    959.0f,  1151.0f, 1407.0f, 1663.0f, 1919.0f, 2303.0f, 2815.0f, 3583.0f
+/* stoGain * 64 (exact integer representation of stoGain * 1e-5 * 6.4e6) */
+static const int32_t kStoGainQ[32] = {
+         0,    320,    704,   1216,   1728,   2240,   2752,   3264,
+      3776,   4544,   5568,   6592,   7616,   9152,  11200,  13248,
+     15296,  18368,  22464,  26560,  30656,  36800,  44992,  53184,
+     61376,  73664,  90048, 106432, 122816, 147392, 180160, 229312
 };
 
-static const float larRange[10][2] = {
-    { -1.6250000f, 0.38465041f },
-    { -0.7255134f, 1.62500000f },
-    { -1.3538182f, 0.62888535f },
-    { -0.4090979f, 1.36354402f },
-    { -0.7099015f, 0.57737373f },
-    { -0.4737691f, 0.82117651f },
-    { -0.8141674f, 0.47146487f },
-    { -0.5001262f, 0.71935197f },
-    { -0.7204825f, 0.47273149f },
-    { -0.3206912f, 0.55081164f }
+/* larRange in Q15 */
+static const int32_t kLarRangeQ15[10][2] = {
+    { -53248,  12604 },
+    { -23774,  53248 },
+    { -44362,  20607 },
+    { -13405,  44681 },
+    { -23262,  18919 },
+    { -15524,  26908 },
+    { -26679,  15449 },
+    { -16388,  23572 },
+    { -23609,  15490 },
+    { -10508,  18049 }
 };
 
-/* Precomputed 1 / (1.001 * 1.05^i) for i = 1..10 (stability damping) */
-static const float larDamp[10] = {
-    0.9514290f, 0.9061229f, 0.8629742f, 0.8218802f, 0.7827430f,
-    0.7454695f, 0.7099710f, 0.6761628f, 0.6439646f, 0.6132996f
+/* 1 / (1.001 * 1.05^i) for i = 1..10 in Q15 */
+static const int32_t kLarDampQ15[10] = {
+    31176, 29692, 28278, 26931, 25649,
+    24428, 23264, 22156, 21101, 20097
 };
 
-/* Fractional delay interpolation FIR coefficients (+1/3 and -1/3 sample) */
-static const float cInterM13[32] = {
-      -49.0f / 32768.0f,    66.0f / 32768.0f,   -96.0f / 32768.0f,   142.0f / 32768.0f,
-     -207.0f / 32768.0f,   294.0f / 32768.0f,  -407.0f / 32768.0f,   553.0f / 32768.0f,
-     -739.0f / 32768.0f,   981.0f / 32768.0f, -1304.0f / 32768.0f,  1758.0f / 32768.0f,
-    -2452.0f / 32768.0f,  3688.0f / 32768.0f, -6669.0f / 32768.0f, 27072.0f / 32768.0f,
-    13496.0f / 32768.0f, -5287.0f / 32768.0f,  3179.0f / 32768.0f, -2182.0f / 32768.0f,
-     1587.0f / 32768.0f, -1185.0f / 32768.0f,   893.0f / 32768.0f,  -672.0f / 32768.0f,
-      500.0f / 32768.0f,  -366.0f / 32768.0f,   263.0f / 32768.0f,  -183.0f / 32768.0f,
-      125.0f / 32768.0f,   -84.0f / 32768.0f,    59.0f / 32768.0f,   -47.0f / 32768.0f
+/* Exact fractional delay interpolation FIR (+1/3 and -1/3) in Q15 */
+static const int32_t kInterM13Q15[32] = {
+      -49,    66,   -96,   142,  -207,   294,  -407,   553,
+     -739,   981, -1304,  1758, -2452,  3688, -6669, 27072,
+    13496, -5287,  3179, -2182,  1587, -1185,   893,  -672,
+      500,  -366,   263,  -183,   125,   -84,    59,   -47
 };
 
 /* Exact RP-CELP 120-bit field bitmaps (MSB-first extraction from voiceBits[0..119]) */
@@ -79,22 +85,22 @@ static const uint8_t *const larBitTables[10] = {
 static const uint8_t larBitLens[10] = { 5, 5, 4, 4, 4, 3, 3, 3, 3, 3 };
 
 static const uint8_t ltpLagBits[3][8] = {
-    { 6,  58, 57, 56, 55, 54, 53, 52 },
-    { 11, 79, 78, 77, 76, 75, 81, 80 },
-    { 16, 103, 102, 101, 100, 99, 98, 97 }
+    {  6,  58,  57,  56,  55,  54,  53,  52 },
+    { 11,  79,  78,  77,  76,  75,  81,  80 },
+    { 16, 103, 102, 101, 100,  99,  98,  97 }
 };
 static const uint8_t ltpGainBits[3][3] = {
-    { 7,  60, 59 },
-    { 12, 83, 82 },
+    {  7,  60,  59 },
+    { 12,  83,  82 },
     { 17, 105, 104 }
 };
 static const uint8_t exGainBits[3][5] = {
-    { 8,  63, 62, 61, 64 },
-    { 13, 87, 86, 85, 84 },
+    {  8,  63,  62,  61,  64 },
+    { 13,  87,  86,  85,  84 },
     { 18, 109, 108, 107, 106 }
 };
 static const uint8_t exDecBits[3][2] = {
-    { 10, 9 },
+    { 10,  9 },
     { 15, 14 },
     { 20, 19 }
 };
@@ -112,7 +118,7 @@ static inline int extractBits(const uint8_t bits[120],
     return r;
 }
 
-static inline float clampf(float x, float lim)
+static inline int32_t clamp32(int32_t x, int32_t lim)
 {
     if (x > lim)
         return lim;
@@ -121,33 +127,42 @@ static inline float clampf(float x, float lim)
     return x;
 }
 
-static inline float lar2reflApprox(float lar)
+static inline int32_t mulQ15(int32_t a, int32_t b)
 {
-    float a = fabsf(lar);
-    float r;
-    if (a < 0.675f)
+    return (int32_t)(((int64_t)a * (int64_t)b) >> 15);
+}
+
+/* Piecewise linear LAR -> reflection coefficient approximation, Q15 -> Q15 */
+static inline int32_t lar2reflApproxQ15(int32_t larQ15)
+{
+    int32_t a = (larQ15 < 0) ? -larQ15 : larQ15;
+    int32_t r;
+    if (a < 22118) {                 /* 0.675 * 32768 */
         r = a;
-    else if (a < 1.225f)
-        r = 0.5f * a + 0.3375f;
-    else
-        r = 0.125f * a + 0.796875f;
-    return (lar < 0.0f) ? -r : r;
+    } else if (a < 40141) {          /* 1.225 * 32768 */
+        r = (a >> 1) + 11059;        /* 0.5*a + 0.3375 */
+    } else {
+        r = (a >> 3) + 26112;        /* 0.125*a + 0.796875 */
+    }
+    return (larQ15 < 0) ? -r : r;
 }
 
-static float interM13(const float *t)
+static int32_t interM13Q(const int32_t *t)
 {
-    float s = 0.0f;
-    for (int i = 0; i < 32; i++)
-        s += t[i - 15] * cInterM13[i];
-    return s;
+    int64_t acc = 0;
+    for (int i = 0; i < 32; i++) {
+        acc += (int64_t)t[i - 15] * (int64_t)kInterM13Q15[i];
+    }
+    return (int32_t)(acc >> 15);
 }
 
-static float inter13(const float *t)
+static int32_t inter13Q(const int32_t *t)
 {
-    float s = 0.0f;
-    for (int i = 0; i < 32; i++)
-        s += t[i - 16] * cInterM13[31 - i];
-    return s;
+    int64_t acc = 0;
+    for (int i = 0; i < 32; i++) {
+        acc += (int64_t)t[i - 16] * (int64_t)kInterM13Q15[31 - i];
+    }
+    return (int32_t)(acc >> 15);
 }
 
 typedef struct {
@@ -159,12 +174,12 @@ typedef struct {
     int N;
 } rpcelpSub_t;
 
-static void synthLongTerm(float *tab, int stIdx, int len, const rpcelpSub_t *sub)
+static void synthLongTermQ(int32_t *tab, int stIdx, int len, const rpcelpSub_t *sub)
 {
     int ilag = sub->ilag;
     int fr = (ilag + 60) % 3;
     int T0 = (ilag + 61) / 3;
-    /* Keep index safe within tab[0..479] (stIdx >= 320, T0 in [20..105]) */
+
     for (int i = stIdx; i < stIdx + len; i++) {
         int j = i - T0;
         if (j < 16 || j + 16 >= 480)
@@ -172,13 +187,13 @@ static void synthLongTerm(float *tab, int stIdx, int len, const rpcelpSub_t *sub
         if (fr == 0)
             tab[i] += tab[j];
         else if (fr == 1)
-            tab[i] += inter13(&tab[j]);
+            tab[i] += inter13Q(&tab[j]);
         else
-            tab[i] += interM13(&tab[j]);
+            tab[i] += interM13Q(&tab[j]);
     }
 }
 
-static void synthExcitation(float *tab, int stIdx, int len, const rpcelpSub_t *sub)
+static void synthExcitationQ(int32_t *tab, int stIdx, int len, const rpcelpSub_t *sub)
 {
     static const int vpTbl[4] = { 3, 4, 4, 6 };
     static const int qTbl[4]  = { 7, 4, 3, 1 };
@@ -192,80 +207,84 @@ static void synthExcitation(float *tab, int stIdx, int len, const rpcelpSub_t *s
     int ph  = ((sub->iph >> (n - vp)) & ((1 << vp) - 1)) % D;
     int s   = sub->iph & ((1 << (n - vp)) - 1);
 
-    float g1 = (sub->ilag == 255) ? 0.0f : QBL[sub->igain & 7];
-    float g2 = stoGain[sub->iexgain & 31] * 1.0e-5f;
+    int32_t g1Q15 = (sub->ilag == 255) ? 0 : kQblQ15[sub->igain & 7];
+    int32_t g2Q   = kStoGainQ[sub->iexgain & 31];
 
-    for (int i = 0; i < len; i++)
-        tab[stIdx + i] *= g1;
+    for (int i = 0; i < len; i++) {
+        tab[stIdx + i] = clamp32(mulQ15(tab[stIdx + i], g1Q15), TP_SIG_CLAMP);
+    }
 
     for (int i = 0; i < Q && ph < len; i++) {
         if ((s >> (Q - 1 - i)) & 1)
-            tab[stIdx + ph] += g2;
+            tab[stIdx + ph] += g2Q;
         else
-            tab[stIdx + ph] -= g2;
+            tab[stIdx + ph] -= g2Q;
         ph += D;
     }
 }
 
-static void synthShortTerm(tetrapolRpcelp_t *st, int stIdx, int len,
-                           const float larIn[10])
+static void synthShortTermQ(tetrapolRpcelpQ_t *st, int32_t *frameOut,
+                            int stIdx, int len, const int32_t larQ15[10])
 {
-    float refl[10];
-    for (int i = 0; i < 10; i++)
-        refl[i] = lar2reflApprox(larIn[i]) * larDamp[i];
+    int32_t reflQ15[10];
+    for (int i = 0; i < 10; i++) {
+        reflQ15[i] = mulQ15(lar2reflApproxQ15(larQ15[i]), kLarDampQ15[i]);
+    }
 
     for (int i = stIdx; i < stIdx + len; i++) {
-        float sri = st->tab[i];
+        int32_t sri = st->tab[i];
         for (int t = 1; t <= 10; t++) {
-            float k = refl[10 - t];
-            sri -= k * st->stV[10 - t];
-            st->stV[11 - t] = clampf(st->stV[10 - t] + k * sri, 1000.0f);
+            int32_t k = reflQ15[10 - t];
+            sri -= mulQ15(k, st->stVQ[10 - t]);
+            sri = clamp32(sri, TP_SIG_CLAMP);
+            st->stVQ[11 - t] = clamp32(st->stVQ[10 - t] + mulQ15(k, sri), TP_SIG_CLAMP);
         }
-        st->tab2[i] = sri;
-        st->stV[0]  = clampf(sri, 1000.0f);
+        frameOut[i - 320] = sri;
+        st->stVQ[0] = clamp32(sri, TP_SIG_CLAMP);
     }
 }
 
-void tetrapol_rpcelpReset(tetrapolRpcelp_t *st)
+void tetrapol_rpcelpQ_reset(tetrapolRpcelpQ_t *st)
 {
     if (st == NULL)
         return;
     memset(st, 0, sizeof(*st));
-    st->agcGain = 80000.0f;
+    st->agcGainQ20 = TP_AGC_INIT_Q20;
 }
 
-void tetrapol_rpcelpDecode(tetrapolRpcelp_t *st,
-                           const uint8_t voiceBits[120],
-                           int16_t pcmOut[TETRAPOL_FRAME_SAMPLES])
+void tetrapol_rpcelpQ_decode(tetrapolRpcelpQ_t *st,
+                             const uint8_t voiceBits[120],
+                             int16_t pcmOut[TETRAPOL_FRAME_SAMPLES])
 {
     if (st == NULL || voiceBits == NULL || pcmOut == NULL)
         return;
 
-    /* Shift 2 previous frames left, zero newest 160-sample frame */
-    memmove(st->tab,  st->tab  + 160, sizeof(float) * 320u);
-    memmove(st->tab2, st->tab2 + 160, sizeof(float) * 320u);
-    memset(st->tab  + 320, 0, sizeof(float) * 160u);
-    memset(st->tab2 + 320, 0, sizeof(float) * 160u);
+    int32_t frameOut[TETRAPOL_FRAME_SAMPLES];
 
-    /* Decode 10 LAR parameters */
-    float curLar[10];
+    /* Shift 2 previous frames left, zero newest 160-sample frame */
+    memmove(st->tab, st->tab + 160, sizeof(int32_t) * 320u);
+    memset(st->tab + 320, 0, sizeof(int32_t) * 160u);
+
+    /* Decode 10 LAR parameters in Q15 */
+    int32_t curLarQ15[10];
     for (int i = 0; i < 10; i++) {
         int nb = larBitLens[i];
         int u  = extractBits(voiceBits, larBitTables[i], nb);
-        float lo = larRange[i][0];
-        float hi = larRange[i][1];
-        curLar[i] = lo + (hi - lo) * ((float)u / (float)((1 << nb) - 1));
+        int32_t lo = kLarRangeQ15[i][0];
+        int32_t hi = kLarRangeQ15[i][1];
+        int32_t denom = (1 << nb) - 1;
+        curLarQ15[i] = lo + (int32_t)(((int64_t)(hi - lo) * u) / denom);
     }
 
     /* Interpolate LAR across the 3 subframes (56, 48, 56 samples) */
-    float subLar[3][10];
+    int32_t subLarQ15[3][10];
     for (int i = 0; i < 10; i++) {
-        float a = curLar[i];
-        float o = st->oldLar[i];
-        subLar[0][i] = 0.875f * o + 0.125f * a;
-        subLar[1][i] = 0.500f * o + 0.500f * a;
-        subLar[2][i] = 0.125f * o + 0.875f * a;
-        st->oldLar[i] = a;
+        int32_t a = curLarQ15[i];
+        int32_t o = st->oldLarQ15[i];
+        subLarQ15[0][i] = (7 * o + a) >> 3;
+        subLarQ15[1][i] = (o + a) >> 1;
+        subLarQ15[2][i] = (o + 7 * a) >> 3;
+        st->oldLarQ15[i] = a;
     }
 
     /* Extract LTP & excitation parameters for the 3 subframes */
@@ -286,73 +305,74 @@ void tetrapol_rpcelpDecode(tetrapolRpcelp_t *st,
 
     /* Run LTP + excitation + short-term LPC synthesis */
     for (int s = 0; s < 3; s++) {
-        synthLongTerm(st->tab, subOffs[s], subLens[s], &subs[s]);
-        synthExcitation(st->tab, subOffs[s], subLens[s], &subs[s]);
-        synthShortTerm(st, subOffs[s], subLens[s], subLar[s]);
+        synthLongTermQ(st->tab, subOffs[s], subLens[s], &subs[s]);
+        synthExcitationQ(st->tab, subOffs[s], subLens[s], &subs[s]);
+        synthShortTermQ(st, frameOut, subOffs[s], subLens[s], subLarQ15[s]);
     }
 
-    /* Soft peak AGC + limiter targeting ~22000 peak (audible, matches DMR/TETRA) */
-    const float *out = &st->tab2[320];
-    float fMax = 0.0f;
+    /* Soft peak AGC + limiter targeting ~22000 peak */
+    int32_t fMax = 0;
     for (int i = 0; i < (int)TETRAPOL_FRAME_SAMPLES; i++) {
-        float a = fabsf(out[i]);
+        int32_t a = (frameOut[i] < 0) ? -frameOut[i] : frameOut[i];
         if (a > fMax)
             fMax = a;
     }
 
     st->agcPeaks[st->agcPos] = fMax;
     st->agcPos = (uint8_t)((st->agcPos + 1u) % 25u);
-    float wMax = fMax;
+    int32_t wMax = fMax;
     for (int i = 0; i < 25; i++) {
         if (st->agcPeaks[i] > wMax)
             wMax = st->agcPeaks[i];
     }
 
-    float want = (wMax > 1.0e-5f) ? (22000.0f / wMax) : 160000.0f;
-    if (want > 240000.0f)
-        want = 240000.0f;
-    if (want < 8000.0f)
-        want = 8000.0f;
+    uint32_t wantQ20 = (wMax > TP_AGC_NOISE_FL)
+        ? (uint32_t)(((uint64_t)22000u << 20) / (uint32_t)wMax)
+        : TP_AGC_IDLE_Q20;
+    if (wantQ20 > TP_AGC_MAX_Q20)
+        wantQ20 = TP_AGC_MAX_Q20;
+    if (wantQ20 < TP_AGC_MIN_Q20)
+        wantQ20 = TP_AGC_MIN_Q20;
 
-    if (want < st->agcGain)
-        st->agcGain = want;
-    else if (want > 1.06f * st->agcGain)
-        st->agcGain *= 1.06f;
+    uint32_t maxUpQ20 = (st->agcGainQ20 * 1085u) >> 10; /* ~1.06x release */
+    if (wantQ20 < st->agcGainQ20)
+        st->agcGainQ20 = wantQ20;
+    else if (wantQ20 > maxUpQ20)
+        st->agcGainQ20 = maxUpQ20;
     else
-        st->agcGain = want;
+        st->agcGainQ20 = wantQ20;
 
     for (int i = 0; i < (int)TETRAPOL_FRAME_SAMPLES; i++) {
-        float v = out[i] * st->agcGain;
-        /* Soft knee limiter above 26000 to prevent harsh clipping */
-        if (v > 26000.0f)
-            v = 26000.0f + (v - 26000.0f) * 0.25f;
-        else if (v < -26000.0f)
-            v = -26000.0f + (v + 26000.0f) * 0.25f;
+        int32_t v = (int32_t)(((int64_t)frameOut[i] * (int64_t)st->agcGainQ20) >> 20);
+        /* Soft knee limiter above 26000 (slope 1/4) */
+        if (v > 26000)
+            v = 26000 + ((v - 26000) >> 2);
+        else if (v < -26000)
+            v = -26000 + ((v + 26000) >> 2);
 
-        if (v > 32767.0f)
-            v = 32767.0f;
-        else if (v < -32768.0f)
-            v = -32768.0f;
+        if (v > 32767)
+            v = 32767;
+        else if (v < -32768)
+            v = -32768;
         pcmOut[i] = (int16_t)v;
         st->lastPcm[i] = (int16_t)v;
     }
 }
 
-void tetrapol_rpcelpConceal(tetrapolRpcelp_t *st,
-                            int16_t pcmOut[TETRAPOL_FRAME_SAMPLES],
-                            uint8_t lostRun)
+void tetrapol_rpcelpQ_conceal(tetrapolRpcelpQ_t *st,
+                              int16_t pcmOut[TETRAPOL_FRAME_SAMPLES],
+                              uint8_t lostRun)
 {
     if (st == NULL || pcmOut == NULL)
         return;
-    static const float decayTbl[5] = { 1.0f, 0.85f, 0.68f, 0.48f, 0.28f };
-    float g = (lostRun < 5u) ? decayTbl[lostRun] : 0.0f;
+    /* { 1.0, 0.85, 0.68, 0.48, 0.28 } in Q15 */
+    static const int32_t decayQ15[5] = { 32768, 27853, 22282, 15729, 9175 };
+    int32_t gQ15 = (lostRun < 5u) ? decayQ15[lostRun] : 0;
     for (int i = 0; i < (int)TETRAPOL_FRAME_SAMPLES; i++) {
-        int32_t v = (int32_t)((float)st->lastPcm[i] * g);
+        int32_t v = ((int32_t)st->lastPcm[i] * gQ15) >> 15;
         if (v > 32767) v = 32767;
         if (v < -32768) v = -32768;
         pcmOut[i] = (int16_t)v;
         st->lastPcm[i] = (int16_t)v;
     }
 }
-
-#endif /* CONFIG_TETRAPOL */

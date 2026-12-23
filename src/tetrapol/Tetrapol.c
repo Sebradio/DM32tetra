@@ -8,13 +8,15 @@
  * (PAS 0001-2 / PAS 0001-3-2 / PAS 0001-3-3) with zero dynamic allocation.
  */
 
-#include "Tetrapol.h"
+#include "tetrapol_dm32.h"
 
-#ifdef CONFIG_TETRAPOL
-
-#include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifndef TETRAPOL_LOCK
+#define TETRAPOL_LOCK()   ((void)0)
+#define TETRAPOL_UNLOCK() ((void)0)
+#endif
 
 #ifdef CONFIG_TETRAPOL_SECTION
 #define TETRAPOL_LARGE __attribute__((section(CONFIG_TETRAPOL_SECTION)))
@@ -205,15 +207,15 @@ typedef struct {
 } tpSegBuf_t;
 
 typedef struct {
-    /* GMSK 8 kbps demodulator (48 kHz -> 6.0 samples/bit) */
-    float    lpfHist[7];
+    /* GMSK 8 kbps integer demodulator (48 kHz -> 6.0 samples/bit, Q12 phase) */
+    int16_t  lpfHist[7];
     uint8_t  lpfPos;
-    float    dcEst;
-    float    envMax;
-    float    envMin;
-    float    prevFilt;
-    float    bitPhase;      /* 0.0 .. 6.0 */
-    float    spb;           /* samples per bit ~ 6.0 */
+    int32_t  dcEstQ4;
+    int32_t  envMaxQ4;
+    int32_t  envMinQ4;
+    int32_t  prevFiltQ4;
+    int32_t  bitPhaseQ12;   /* 0 .. spbQ12 */
+    int32_t  spbQ12;        /* samples per bit in Q12 (6 * 4096 = 24576) */
     bool     prevSign;
 
     /* Physical bit stream ring */
@@ -262,14 +264,25 @@ typedef struct {
 } tpState_t;
 
 static tpState_t tp TETRAPOL_LARGE;
-static pthread_mutex_t tpMutex = PTHREAD_MUTEX_INITIALIZER;
 static tetrapolAudioCb_t tpAudioCb;
 static bool tpInited;
 
-/* 7-tap Blackman-windowed LPF for 48 kHz (fc ~ 4.8 kHz, unit gain) */
-static const float gmskLpf[7] = {
-    0.030f, 0.115f, 0.225f, 0.260f, 0.225f, 0.115f, 0.030f
+#ifndef TETRAPOL_SAMPLE_RATE_HZ
+#define TETRAPOL_SAMPLE_RATE_HZ 32000u
+#endif
+#if TETRAPOL_SAMPLE_RATE_HZ == 32000u
+#define TETRAPOL_SPB_Q12 (4 * 4096) /* 32000 / 8000 = 4.0 samples/bit */
+/* 7-tap Blackman-windowed LPF for 32 kHz (fc = 4.8 kHz, Q15 unit gain sum=32768) */
+static const int16_t gmskLpfQ15[7] = {
+    0, 971, 8008, 14810, 8008, 971, 0
 };
+#else
+#define TETRAPOL_SPB_Q12 (6 * 4096) /* 48000 / 8000 = 6.0 samples/bit */
+/* 7-tap Blackman-windowed LPF for 48 kHz (fc ~ 4.8 kHz, Q15 unit gain sum=32768) */
+static const int16_t gmskLpfQ15[7] = {
+    983, 3768, 7373, 8520, 7373, 3768, 983
+};
+#endif
 
 /* =========================================================================
  * Bit & CRC helpers (PAS 0001-2 / PAS 0001-3-3)
@@ -1341,9 +1354,9 @@ static void processPhyFrame(const uint8_t frData[TP_DATA_LEN], uint32_t nowMs)
             tetrapol_rpcelpConceal(&tp.rpcelp, pcm, tp.voiceLostRun);
             tetrapolAudioCb_t cb = tpAudioCb;
             if (cb != NULL) {
-                pthread_mutex_unlock(&tpMutex);
+                TETRAPOL_UNLOCK();
                 cb(pcm);
-                pthread_mutex_lock(&tpMutex);
+                TETRAPOL_LOCK();
             }
         }
         /* Only re-detect SCR if NOT locked via CCH grant and NOT in active speech */
@@ -1385,9 +1398,9 @@ static void processPhyFrame(const uint8_t frData[TP_DATA_LEN], uint32_t nowMs)
 
         tetrapolAudioCb_t cb = tpAudioCb;
         if (cb != NULL) {
-            pthread_mutex_unlock(&tpMutex);
+            TETRAPOL_UNLOCK();
             cb(pcm);
-            pthread_mutex_lock(&tpMutex);
+            TETRAPOL_LOCK();
         }
         return;
     }
@@ -1571,9 +1584,9 @@ static void feedBits(const uint8_t *bits, int nbits, uint32_t nowMs)
 
 void tetrapol_init(void)
 {
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     memset(&tp, 0, sizeof(tp));
-    tp.spb             = 4.0f; /* 32000 / 8000 */
+    tp.spbQ12          = TETRAPOL_SPB_Q12;
     tp.scr             = -1;
     tp.status.scr      = -1;
     tp.status.followEn = true;
@@ -1581,14 +1594,14 @@ void tetrapol_init(void)
     tp.status.bandPlan = TETRAPOL_PLAN_INPT_10K;
     tetrapol_rpcelpReset(&tp.rpcelp);
     tpInited           = true;
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 void tetrapol_reset(uint32_t homeFreqHz)
 {
     if (!tpInited)
         tetrapol_init();
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     bool followEn  = tp.status.followEn;
     bool skipEnc   = tp.status.skipEnc;
     uint8_t plan   = tp.status.bandPlan;
@@ -1597,12 +1610,12 @@ void tetrapol_reset(uint32_t homeFreqHz)
 
     tp.lpfPos      = 0;
     memset(tp.lpfHist, 0, sizeof(tp.lpfHist));
-    tp.dcEst       = 0.0f;
-    tp.envMax      = 0.0f;
-    tp.envMin      = 0.0f;
-    tp.prevFilt    = 0.0f;
-    tp.bitPhase    = 0.0f;
-    tp.spb         = 6.0f;
+    tp.dcEstQ4     = 0;
+    tp.envMaxQ4    = 0;
+    tp.envMinQ4    = 0;
+    tp.prevFiltQ4  = 0;
+    tp.bitPhaseQ12 = 0;
+    tp.spbQ12      = TETRAPOL_SPB_Q12;
     tp.prevSign    = false;
     tp.bitBegin    = TP_DATA_OFFS;
     tp.bitEnd      = TP_DATA_OFFS;
@@ -1633,20 +1646,20 @@ void tetrapol_reset(uint32_t homeFreqHz)
     tp.status.historyCount = hCnt;
     tp.histHead            = hHead;
     tp.histCount           = hCnt;
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 void tetrapol_retuneReset(uint32_t tunedFreqHz, int forcedScr, bool isFollowTch)
 {
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     tp.lpfPos      = 0;
     memset(tp.lpfHist, 0, sizeof(tp.lpfHist));
-    tp.dcEst       = 0.0f;
-    tp.envMax      = 0.0f;
-    tp.envMin      = 0.0f;
-    tp.prevFilt    = 0.0f;
-    tp.bitPhase    = 0.0f;
-    tp.spb         = 6.0f;
+    tp.dcEstQ4     = 0;
+    tp.envMaxQ4    = 0;
+    tp.envMinQ4    = 0;
+    tp.prevFiltQ4  = 0;
+    tp.bitPhaseQ12 = 0;
+    tp.spbQ12      = TETRAPOL_SPB_Q12;
     tp.bitBegin    = TP_DATA_OFFS;
     tp.bitEnd      = TP_DATA_OFFS;
     tp.hasSync     = false;
@@ -1682,7 +1695,7 @@ void tetrapol_retuneReset(uint32_t tunedFreqHz, int forcedScr, bool isFollowTch)
         tp.lastVoiceFrameMs = 0u;
     }
     memset(&tp.followReq, 0, sizeof(tp.followReq));
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 void tetrapol_onReturnHome(uint32_t homeFreqHz)
@@ -1700,7 +1713,7 @@ void tetrapol_processSamples(const int16_t *samples, size_t len, uint32_t nowMs)
     if (samples == NULL || len == 0u)
         return;
 
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
 
     if (tp.isFollowTch && tp.followStartMs == 0u)
         tp.followStartMs = nowMs;
@@ -1709,47 +1722,49 @@ void tetrapol_processSamples(const int16_t *samples, size_t len, uint32_t nowMs)
     int nBits = 0;
 
     for (size_t i = 0u; i < len; ++i) {
-        /* 7-tap Gaussian/Blackman smoothing LPF at 48 kHz */
-        tp.lpfHist[tp.lpfPos] = (float)samples[i];
-        float y = 0.0f;
+        /* 7-tap Gaussian/Blackman smoothing LPF at 48 kHz (integer Q15 -> Q4) */
+        tp.lpfHist[tp.lpfPos] = samples[i];
+        int32_t acc = 0;
         uint8_t idx = tp.lpfPos;
         for (int k = 0; k < 7; ++k) {
-            y += tp.lpfHist[idx] * gmskLpf[k];
+            acc += (int32_t)tp.lpfHist[idx] * (int32_t)gmskLpfQ15[k];
             idx = (idx == 0u) ? 6u : (uint8_t)(idx - 1u);
         }
         tp.lpfPos = (uint8_t)((tp.lpfPos + 1u) % 7u);
+        int32_t yQ4 = acc >> 11; /* (acc >> 15) << 4 */
 
-        /* Min/max envelope DC tracker: stays centered across long GMSK runs
-         * and absorbs +/-1.5 kHz XTAL frequency offset cleanly. */
-        if (y > tp.envMax) tp.envMax = y;
-        else               tp.envMax -= 0.0020f * (tp.envMax - y);
-        if (y < tp.envMin) tp.envMin = y;
-        else               tp.envMin += 0.0020f * (y - tp.envMin);
-        tp.dcEst += 0.02f * (0.5f * (tp.envMax + tp.envMin) - tp.dcEst);
-        float s = y - tp.dcEst;
-        float span = tp.envMax - tp.envMin;
+        /* Min/max envelope DC tracker in Q4: stays centered across long GMSK runs */
+        if (yQ4 > tp.envMaxQ4) tp.envMaxQ4 = yQ4;
+        else                  tp.envMaxQ4 -= (tp.envMaxQ4 - yQ4) >> 9;
+        if (yQ4 < tp.envMinQ4) tp.envMinQ4 = yQ4;
+        else                  tp.envMinQ4 += (yQ4 - tp.envMinQ4) >> 9;
+        int32_t midQ4 = (tp.envMaxQ4 + tp.envMinQ4) >> 1;
+        tp.dcEstQ4 += ((midQ4 - tp.dcEstQ4) * 5) >> 8; /* ~0.0195 */
+        int32_t sQ4 = yQ4 - tp.dcEstQ4;
+        int32_t spanQ4 = tp.envMaxQ4 - tp.envMinQ4;
 
-        /* Smooth zero-crossing timing PLL (nudge only on clean transitions) */
-        bool sign = (s >= 0.0f);
+        /* Smooth zero-crossing timing PLL in Q12 */
+        bool sign = (sQ4 >= 0);
         if (sign != tp.prevSign) {
-            if (fabsf(s - tp.prevFilt) > 0.08f * span) {
-                float err = (0.5f * tp.spb) - tp.bitPhase;
-                tp.bitPhase += 0.07f * err;
+            int32_t diffQ4 = sQ4 - tp.prevFiltQ4;
+            if (diffQ4 < 0) diffQ4 = -diffQ4;
+            if (diffQ4 > ((spanQ4 * 20) >> 8)) { /* ~0.078 * span */
+                int32_t errQ12 = (tp.spbQ12 >> 1) - tp.bitPhaseQ12;
+                tp.bitPhaseQ12 += (errQ12 * 287) >> 12; /* ~0.07 */
             }
             tp.prevSign = sign;
         }
 
-        tp.bitPhase += 1.0f;
-        if (tp.bitPhase >= tp.spb) {
-            tp.bitPhase -= tp.spb;
-            /* Sample bit near mid-symbol (with linear interpolation) */
-            outBits[nBits++] = (s >= 0.0f) ? 1u : 0u;
+        tp.bitPhaseQ12 += 4096; /* +1.0 sample */
+        if (tp.bitPhaseQ12 >= tp.spbQ12) {
+            tp.bitPhaseQ12 -= tp.spbQ12;
+            outBits[nBits++] = (sQ4 >= 0) ? 1u : 0u;
             if (nBits == (int)sizeof(outBits)) {
                 feedBits(outBits, nBits, nowMs);
                 nBits = 0;
             }
         }
-        tp.prevFilt = s;
+        tp.prevFiltQ4 = sQ4;
     }
 
     if (nBits > 0)
@@ -1783,7 +1798,7 @@ void tetrapol_processSamples(const int16_t *samples, size_t len, uint32_t nowMs)
         }
     }
 
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 bool tetrapol_takeFollowReq(tetrapolFollowReq_t *req)
@@ -1791,55 +1806,55 @@ bool tetrapol_takeFollowReq(tetrapolFollowReq_t *req)
     if (req == NULL)
         return false;
     bool has = false;
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     if (tp.followReq.active || tp.followReq.returnHome) {
         *req = tp.followReq;
         memset(&tp.followReq, 0, sizeof(tp.followReq));
         has = true;
     }
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
     return has;
 }
 
 void tetrapol_setFollow(bool en)
 {
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     tp.status.followEn = en;
     if (!en && tp.isFollowTch) {
         tp.followReq.active     = false;
         tp.followReq.returnHome = true;
     }
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 void tetrapol_setSkipEnc(bool en)
 {
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     tp.status.skipEnc = en;
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 void tetrapol_setBandPlan(uint8_t plan)
 {
     if (plan >= TETRAPOL_PLAN_COUNT)
         plan = TETRAPOL_PLAN_INPT_10K;
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     tp.status.bandPlan = plan;
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 uint8_t tetrapol_cycleBandPlan(void)
 {
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     tp.status.bandPlan = (uint8_t)((tp.status.bandPlan + 1u) % TETRAPOL_PLAN_COUNT);
     uint8_t p = tp.status.bandPlan;
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
     return p;
 }
 
 void tetrapol_skipCurrentCall(void)
 {
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     if (tp.isFollowTch) {
         tp.skipGroupId      = tp.status.activeGroup;
         tp.skipChanId       = tp.status.activeChannel;
@@ -1847,26 +1862,26 @@ void tetrapol_skipCurrentCall(void)
         tp.followReq.active     = false;
         tp.followReq.returnHome = true;
     }
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 void tetrapol_clearHistory(void)
 {
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     tp.histHead  = 0u;
     tp.histCount = 0u;
     tp.status.historyCount = 0u;
     tp.status.nNeighbours  = 0u;
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 void tetrapol_getStatus(tetrapolStatus_t *out)
 {
     if (out == NULL)
         return;
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     *out = tp.status;
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
 }
 
 bool tetrapol_getHistory(uint8_t index, tetrapolEvent_t *out)
@@ -1874,13 +1889,13 @@ bool tetrapol_getHistory(uint8_t index, tetrapolEvent_t *out)
     if (out == NULL)
         return false;
     bool ok = false;
-    pthread_mutex_lock(&tpMutex);
+    TETRAPOL_LOCK();
     if (index < tp.histCount) {
         uint8_t pos = (uint8_t)((tp.histHead + index) % TETRAPOL_HISTORY_SIZE);
         *out = tp.history[pos];
         ok = true;
     }
-    pthread_mutex_unlock(&tpMutex);
+    TETRAPOL_UNLOCK();
     return ok;
 }
 
@@ -2084,4 +2099,15 @@ bool tetrapol_decodeRfsi(const char *caller, tetrapolRfsiInfo_t *out)
     return true;
 }
 
-#endif /* CONFIG_TETRAPOL */
+
+
+void tetrapol_feedRawBits(const uint8_t *bits, int nbits, uint32_t nowMs)
+{
+    if (bits == NULL || nbits <= 0)
+        return;
+    TETRAPOL_LOCK();
+    if (tp.isFollowTch && tp.followStartMs == 0u)
+        tp.followStartMs = nowMs;
+    feedBits(bits, nbits, nowMs);
+    TETRAPOL_UNLOCK();
+}

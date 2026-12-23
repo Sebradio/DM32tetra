@@ -747,14 +747,9 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'signal-tools-tests.patch', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	if args.tetrapol:
-		tp_dst = tree / 'core' / 'tetrapol'
-		tp_dst.mkdir(parents=True, exist_ok=True)
-		for f in (ROOT / 'src' / 'tetrapol').glob('*'):
-			shutil.copy2(f, tp_dst / f.name)
-		version += '-tetrapol'
-		preset = 'custom'
-		options.update(TETRAPOL='y', NET_PPP='n', DMR_IP_GATEWAY='n', SATELLITE_TLE='n',
-		               LANG_FR='y', LANG_DEFAULT_FR='y')
+		for patch in ('tetra-rx.patch', 'tetra-connect-group.patch', 'tetra-es.patch', 'tetra-channels.patch'):
+			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
+		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	if args.tetra:
 		# tetra-connect-group: a group caller's D-CONNECT / D-TX-GRANTED no longer turns the group call into a private one
 		patches = ['tetra-rx.patch', 'tetra-connect-group.patch', 'tetra-es.patch', 'tetra-channels.patch']
@@ -833,10 +828,25 @@ def main():
 		tp_dst = tree / 'core' / 'tetrapol'
 		tp_dst.mkdir(parents=True, exist_ok=True)
 		for f in (ROOT / 'src' / 'tetrapol').glob('*'):
-			shutil.copy2(f, tp_dst / f.name)
+			if f.is_file():
+				shutil.copy2(f, tp_dst / f.name)
+		mk = tree / 'Makefile'
+		mk_txt = mk.read_text(encoding='utf-8')
+		if 'CORE_DIRS += core/tetrapol' not in mk_txt:
+			mk_txt = mk_txt.replace(
+				'CORE_DIRS += core/tetra\n',
+				'CORE_DIRS += core/tetra\nCORE_DIRS += core/tetrapol\n',
+				1,
+			)
+			mk_txt = mk_txt.replace(
+				'CPPFLAGS += -Ihal',
+				'CPPFLAGS += -DCONFIG_TETRAPOL=1 -Ihal',
+				1,
+			)
+			mk.write_text(mk_txt, encoding='utf-8')
 		version += '-tetrapol'
 		preset = 'custom'
-		options.update(TETRAPOL='y', NET_PPP='n', DMR_IP_GATEWAY='n', SATELLITE_TLE='n',
+		options.update(TETRA='y', TETRAPOL='y', NET_PPP='n', DMR_IP_GATEWAY='n', SATELLITE_TLE='n',
 		               LANG_FR='y', LANG_DEFAULT_FR='y')
 	if args.tetra:
 		# Leave the codec region untouched and keep every voice mode in this profile.
