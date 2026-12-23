@@ -24,9 +24,9 @@
 #include "tetrapol/radio_tetrapol.h"
 #include "tetrapol/Tetrapol.h"
 
-#define WIDE_RING       1024u               /* 32 ms at 32 kHz (power of 2) */
+#define WIDE_RING       2048u               /* 64 ms at 32 kHz (power of 2) */
 #define BLOCK           128u                /* 4 ms at 32 kHz (32 bits) */
-#define PCM_RING        2048u               /* 256 ms at 8 kHz (power of 2) */
+#define PCM_RING        1024u               /* 128 ms at 8 kHz (power of 2) */
 #define PCM_PRIME       (4u * TETRAPOL_FRAME_SAMPLES) /* 80 ms prebuffer */
 #define IN_PER_CHUNK    8u                  /* 8 samples @ 8 kHz -> 32 @ 32 kHz */
 #define PROMPT_CHUNK    32u                 /* C7_PROMPT_CHUNK (1 ms at 32 kHz) */
@@ -48,6 +48,8 @@ static volatile uint32_t head, tail;
 static volatile uint32_t pcm_head, pcm_tail;
 static volatile uint32_t wide_samples;
 static volatile uint32_t fifo_pushes;
+static volatile uint32_t wide_drops;
+static volatile uint32_t hw_gaps;
 static volatile uint16_t wide_peak;
 static volatile uint16_t last_pcm_peak;
 static volatile uint8_t  last_err;
@@ -251,11 +253,12 @@ static void service_audio_route(void)
 
 static void on_wide_rx(const int16_t *samples, uint16_t count, bool gap, void *ctx)
 {
-    (void)gap;
     (void)ctx;
     tp_mem_t *m = mem;
     if (!m || !running || pending_retune)
         return;
+    if (gap)
+        hw_gaps++;
     wide_samples += count;
     uint16_t pk = 0u;
     uint32_t h = head;
@@ -267,6 +270,8 @@ static void on_wide_rx(const int16_t *samples, uint16_t count, bool gap, void *c
         if ((h - tail) < WIDE_RING) {
             m->ring[h & (WIDE_RING - 1u)] = samples[i];
             h++;
+        } else {
+            wide_drops++;
         }
     }
     wide_peak = pk;
@@ -285,6 +290,8 @@ static void do_worker_retune(uint32_t hz, int forced_scr, bool is_follow)
     pcm_head = pcm_tail = 0;
     spk_route(false);
     wide_samples = 0u;
+    wide_drops = 0u;
+    hw_gaps = 0u;
     wide_peak = 0u;
     last_pcm_peak = 0u;
 
@@ -354,6 +361,8 @@ bool radio_tetrapol_begin(uint32_t hz)
     last_err = 0u;
     wide_samples = 0u;
     fifo_pushes = 0u;
+    wide_drops = 0u;
+    hw_gaps = 0u;
     wide_peak = 0u;
     last_pcm_peak = 0u;
     audio_en = false;       /* Press 3 to enable 32 kHz upsampled C7_PROMPT_FIFO audio */
@@ -464,6 +473,8 @@ void radio_tetrapol_get_diag(radio_tetrapol_diag_t *d)
         return;
     d->wide_samples = wide_samples;
     d->fifo_pushes  = fifo_pushes;
+    d->wide_drops   = wide_drops;
+    d->hw_gaps      = hw_gaps;
     d->wide_peak    = wide_peak;
     d->pcm_peak     = last_pcm_peak;
     d->err          = last_err;

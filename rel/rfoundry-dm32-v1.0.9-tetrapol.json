@@ -1,0 +1,11 @@
+﻿{
+    "format":  "rfoundry-release/1",
+    "board":  "dm32",
+    "version":  "v1.0.9-tetrapol",
+    "git":  "8d61ffb",
+    "file":  "rfoundry-dm32-v1.0.9-tetrapol.bin",
+    "size":  851912,
+    "sha256":  "ef54c18c9e9566dfa2eeca76545e61885ee80b825113d475aeb0360182ce9801",
+    "address":  "0x0300C000",
+    "notes":  "WIDE_RING=2048 (64 ms), PCM_RING=1024 (128 ms), DR:\u003cring\u003e+\u003chw\u003e sample drop/gap diag"
+}

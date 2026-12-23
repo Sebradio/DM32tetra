@@ -12,6 +12,8 @@
 typedef struct {
     uint32_t wide_samples;   /* total 32 kHz samples received from HR_C7000 */
     uint32_t fifo_pushes;    /* 32-sample chunks pushed directly to C7_PROMPT_FIFO */
+    uint32_t wide_drops;     /* samples dropped due to WIDE_RING overflow */
+    uint32_t hw_gaps;        /* gap==true events reported by HR_C7000 rx_wide */
     uint16_t wide_peak;      /* recent peak absolute sample amplitude */
     uint16_t pcm_peak;       /* peak decoded RP-CELP sample */
     uint8_t  err;            /* 0=OK, 1=NO_BB, 2=NO_MEM, 3=WIDE_FAIL, 4=NO_TASK */
