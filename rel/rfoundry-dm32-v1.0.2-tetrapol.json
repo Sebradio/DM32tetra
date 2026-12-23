@@ -1,0 +1,39 @@
+﻿{
+  "format": "rfoundry-release/1",
+  "board": "dm32",
+  "board_name": "Baofeng DM-32UV",
+  "version": "v1.0.2-tetrapol",
+  "git": "8a9c1e4",
+  "git_full": "8a9c1e4",
+  "image": {
+    "file": "rfoundry-dm32-v1.0.2-tetrapol.bin",
+    "size": 850688,
+    "sha256": "54758daca18dade416724bf7c175d929e4fd29997ee4b31e1e90020b7214f64c"
+  },
+  "ranges": [
+    {
+      "addr": "0x0300C000",
+      "size": 850688
+    }
+  ],
+  "sectors": [
+    0
+  ],
+  "codec": {
+    "included": false,
+    "profile": "dm32-049",
+    "sectors": [
+      1
+    ],
+    "windows": [
+      {
+        "addr": "0x030E8000",
+        "size": 98304
+      }
+    ],
+    "keep_supported": false
+  },
+  "features": "FM DMR P25 NXDN YSF M17 DSTAR TETRA TETRAPOL CW APRS GPS FR",
+  "toolchain": "csky-elf-gcc 14.3.0",
+  "variant": "full-no-kawaii"
+}

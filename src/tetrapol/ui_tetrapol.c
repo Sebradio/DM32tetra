@@ -103,11 +103,19 @@ static void tp_draw(void)
 	gfx_text(sm, 0, y, buf, ui_col.dim);
 	y += gap;
 
-	snprintf(buf, sizeof buf, "TSDU:%lu  BN:%u BS:%u",
-		 (unsigned long)st.tsduCount,
-		 (unsigned)st.bnId,
-		 (unsigned)st.bsId);
-	gfx_text(sm, 0, y, buf, ui_col.dim);
+	radio_tetrapol_diag_t dg;
+	radio_tetrapol_get_diag(&dg);
+	if (dg.err != 0u) {
+		static const char *const errs[5] = { "OK", "NO_BB", "NO_MEM", "NO_WIDE", "NO_TASK" };
+		snprintf(buf, sizeof buf, "ERR:%s  TSDU:%lu", errs[dg.err < 5u ? dg.err : 0u], (unsigned long)st.tsduCount);
+		gfx_text(sm, 0, y, buf, ui_col.warn);
+	} else {
+		snprintf(buf, sizeof buf, "32k:%luk PK:%u T:%lu",
+			 (unsigned long)(dg.wide_samples / 1000u),
+			 (unsigned)dg.wide_peak,
+			 (unsigned long)st.tsduCount);
+		gfx_text(sm, 0, y, buf, dg.wide_samples ? ui_col.rx : ui_col.warn);
+	}
 
 	ui_draw_hint("U/D:Freq OK:Suivi 1:Plan 2:Chif", false);
 }

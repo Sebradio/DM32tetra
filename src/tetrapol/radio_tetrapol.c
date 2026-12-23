@@ -21,7 +21,7 @@
 #define BLOCK           128u                /* 4 ms at 32 kHz (32 bits) */
 #define PCM_RING        2048u               /* 256 ms at 8 kHz (power of 2) */
 #define PCM_PRIME       (3u * TETRAPOL_FRAME_SAMPLES) /* 60 ms prebuffer */
-#define TASK_STACK      896u
+#define TASK_STACK      896u                /* 3584 B (stack-check verified) */
 #define TASK_PRIO       4
 #define HZ_START        390000000u
 
@@ -33,6 +33,9 @@ typedef struct {
 static tp_mem_t *volatile mem;
 static volatile uint32_t head, tail;
 static volatile uint32_t pcm_head, pcm_tail;
+static volatile uint32_t wide_samples;
+static volatile uint16_t wide_peak;
+static volatile uint8_t  last_err;
 static volatile bool running;
 static volatile bool worker_done;
 static volatile bool req_on;
@@ -67,7 +70,6 @@ static void on_audio(const int16_t pcm[TETRAPOL_FRAME_SAMPLES])
     stream_want = true;
 }
 
-/* Audio task 8 kHz block callback (matches radio_tetra.c pattern) */
 static void audio_block(const int16_t *mic, int16_t *spk, void *ctx)
 {
     (void)mic;
@@ -106,13 +108,20 @@ static void on_wide_rx(const int16_t *samples, uint16_t count, bool gap, void *c
     tp_mem_t *m = mem;
     if (!m || !running)
         return;
+    wide_samples += count;
+    uint16_t pk = 0u;
     uint32_t h = head;
     for (uint16_t i = 0; i < count; i++) {
-        if ((h - tail) >= WIDE_RING)
-            break;
-        m->ring[h & (WIDE_RING - 1u)] = samples[i];
-        h++;
+        int32_t s = samples[i];
+        uint16_t a = (uint16_t)(s < 0 ? -s : s);
+        if (a > pk)
+            pk = a;
+        if ((h - tail) < WIDE_RING) {
+            m->ring[h & (WIDE_RING - 1u)] = samples[i];
+            h++;
+        }
     }
+    wide_peak = pk;
     __atomic_thread_fence(__ATOMIC_RELEASE);
     head = h;
 }
@@ -163,13 +172,20 @@ bool radio_tetrapol_begin(uint32_t hz)
 {
     if (running)
         return true;
-    if (board.baseband == NULL || board.baseband->rx_wide_start == NULL)
+    last_err = 0u;
+    wide_samples = 0u;
+    wide_peak = 0u;
+    if (board.baseband == NULL || board.baseband->rx_wide_start == NULL) {
+        last_err = 1u;
         return false;
+    }
     if (tp_lock == NULL)
         tp_lock = xSemaphoreCreateMutex();
     tp_mem_t *m = (tp_mem_t *)pvPortMalloc(sizeof(tp_mem_t));
-    if (!m)
+    if (!m) {
+        last_err = 2u;
         return false;
+    }
     memset(m, 0, sizeof(tp_mem_t));
     head = tail = 0;
     pcm_head = pcm_tail = 0;
@@ -182,18 +198,26 @@ bool radio_tetrapol_begin(uint32_t hz)
     tetrapol_reset(cur_hz);
     tetrapol_setAudioCallback(on_audio);
 
+    /* Critical: HR_C7000 air_take() ONLY succeeds in RADIO_MODE_DMR (digital mode)
+     * with no FM receive copy (APRS) active! */
+    if (board.radio != NULL && board.radio->set_mode != NULL) {
+        board.radio->set_mode(RADIO_MODE_DMR);
+    }
+    retune_rf(cur_hz);
+
     mem = m;
     running = true;
     req_on = true;
-    retune_rf(cur_hz);
     if (xTaskCreate(tetrapol_worker, "tetrapol", TASK_STACK, NULL, TASK_PRIO, &tp_task) != pdPASS) {
         running = false;
         req_on = false;
         mem = NULL;
         vPortFree(m);
+        last_err = 4u;
         return false;
     }
     if (!board.baseband->rx_wide_start(on_wide_rx, NULL)) {
+        last_err = 3u;
         radio_tetrapol_end();
         return false;
     }
@@ -252,5 +276,14 @@ void radio_tetrapol_get_status(tetrapolStatus_t *st)
 {
     if (st)
         tetrapol_getStatus(st);
+}
+void radio_tetrapol_get_diag(radio_tetrapol_diag_t *d)
+{
+    if (!d)
+        return;
+    d->wide_samples = wide_samples;
+    d->wide_peak    = wide_peak;
+    d->err          = last_err;
+    d->running      = running;
 }
 #endif // CONFIG_TETRAPOL

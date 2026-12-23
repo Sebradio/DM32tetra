@@ -9,6 +9,13 @@
 #include <stdint.h>
 #include "tetrapol/Tetrapol.h"
 
+typedef struct {
+    uint32_t wide_samples;   /* total 32 kHz samples received from HR_C7000 */
+    uint16_t wide_peak;      /* recent peak absolute sample amplitude */
+    uint8_t  err;            /* 0=OK, 1=NO_BB, 2=NO_MEM, 3=WIDE_FAIL, 4=NO_TASK */
+    bool     running;
+} radio_tetrapol_diag_t;
+
 bool radio_tetrapol_begin(uint32_t hz);
 void radio_tetrapol_select(uint32_t hz);
 void radio_tetrapol_end(void);
@@ -20,6 +27,7 @@ void radio_tetrapol_set_follow(bool en);
 void radio_tetrapol_set_skip_enc(bool en);
 void radio_tetrapol_set_band_plan(uint8_t plan);
 void radio_tetrapol_get_status(tetrapolStatus_t *st);
+void radio_tetrapol_get_diag(radio_tetrapol_diag_t *d);
 
 bool radio_tetrapol_requested(void);
 
