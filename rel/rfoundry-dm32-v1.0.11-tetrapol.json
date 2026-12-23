@@ -1,0 +1,11 @@
+﻿{
+    "format":  "rfoundry-release/1",
+    "board":  "dm32",
+    "version":  "v1.0.11-tetrapol",
+    "git":  "155ea78",
+    "file":  "rfoundry-dm32-v1.0.11-tetrapol.bin",
+    "size":  852924,
+    "sha256":  "41ec89e6e82a8d451617b2e2fa4a090a8f4c6b1c613610f23c07220dd1650811",
+    "address":  "0x0300C000",
+    "notes":  "Live manual audio tuning menu (keys 4..9): upsamp 1x..4x, mode LIN/ZOH/TON (440 Hz), settle_us, gain, byte order/polarity, poll_us"
+}

@@ -2,11 +2,9 @@
 // TETRAPOL receive on the Baofeng DM-32UV (HR_C7000 32 kHz wide discriminator
 // via C7_AUDIO_DIV/4 + FD6818 + integer-only PAS 0001-2 / RP-CELP decoder).
 //
-// Because rx_wide divides C7_AUDIO_DIV by 4, the HR_C7000 C7_PROMPT_FIFO clock
-// also runs at 32 kHz (4x normal rate). We linearly upsample 8 kHz RP-CELP
-// audio 4x to 32 kHz and feed 32-sample (1 ms) chunks via TIMER_PCM (IRQ_TIMER6)
-// with a 60 us settle interval: no IRQ_PCM_WR, no C7_AUDIO_PCM_MIC, and no 6 KB
-// audio_task stack.
+// Live-tunable direct C7_PROMPT_FIFO audio feeder driven by TIMER_PCM (IRQ_TIMER6):
+// keys 4..9 adjust upsample ratio, interp/440Hz tone test, settle_us, gain,
+// byte order/polarity, and poll_us in real time without reflashing.
 #include "config.h"
 #if CONFIG_TETRAPOL
 #include <stddef.h>
@@ -28,15 +26,18 @@
 #define BLOCK           128u                /* 4 ms at 32 kHz (32 bits) */
 #define PCM_RING        1024u               /* 128 ms at 8 kHz (power of 2) */
 #define PCM_PRIME       (4u * TETRAPOL_FRAME_SAMPLES) /* 80 ms prebuffer */
-#define IN_PER_CHUNK    8u                  /* 8 samples @ 8 kHz -> 32 @ 32 kHz */
-#define PROMPT_CHUNK    32u                 /* C7_PROMPT_CHUNK (1 ms at 32 kHz) */
-#define SETTLE_US       200u                /* HRC_PROMPT_SETTLE_US (min 100 us measured) */
-#define POLL_US         200u                /* poll interval while playing */
+#define PROMPT_CHUNK    32u                 /* C7_PROMPT_CHUNK */
 #define IDLE_POLL_US    2000u               /* poll interval while waiting */
-#define HANG_CHUNKS     200u                /* 200 ms silence hang time */
+#define HANG_CHUNKS     200u                /* ~200 ms silence hang time */
 #define TASK_STACK      896u                /* 3584 B (stack-check verified) */
 #define TASK_PRIO       4
 #define HZ_START        390000000u
+
+/* 18-sample ~444 Hz sine wave at 8 kHz (peak ~12000) for clean hardware FIFO test */
+static const int16_t kTone8k[18] = {
+        0,  4104,  7713, 10392, 11818, 11818, 10392,  7713,  4104,
+        0, -4104, -7713,-10392,-11818,-11818,-10392, -7713, -4104
+};
 
 typedef struct {
     int16_t ring[WIDE_RING];
@@ -67,9 +68,20 @@ static bool fifo_settling;
 static uint32_t fifo_ready_at;
 static uint16_t hang_left;
 static int32_t upsamp_prev;
+static uint32_t upsamp_phase;   /* Q8 fractional phase for 1x/2x/3x/4x */
+static uint8_t tone_idx;
 static volatile uint32_t cur_hz = HZ_START, home_hz = HZ_START;
 static TaskHandle_t tp_task;
 static SemaphoreHandle_t tp_lock;
+
+static volatile radio_tetrapol_audio_cfg_t acfg = {
+    .upsamp    = 4u,
+    .mode      = 0u,
+    .settle_us = 200u,
+    .poll_us   = 200u,
+    .gain_idx  = 1u,
+    .byte_mode = 0u,
+};
 
 static void tp_mutex_lock(void)
 {
@@ -92,11 +104,51 @@ static void spk_route(bool on)
     }
 }
 
-/* Runs in IRQ_TIMER6 (TIMER_PCM) context: feeds 32 kHz upsampled chunks to C7_PROMPT_FIFO */
+static inline int16_t apply_gain_fmt(int32_t v, uint8_t gain_idx, uint8_t byte_mode)
+{
+    if (gain_idx == 0u)      v >>= 1;
+    else if (gain_idx == 2u) v <<= 1;
+    else if (gain_idx == 3u) v <<= 2;
+    if (v > 32767)  v = 32767;
+    if (v < -32768) v = -32768;
+    if (byte_mode == 2u) {
+        v = -v;
+        if (v > 32767) v = 32767;
+    }
+    int16_t s = (int16_t)v;
+    if (byte_mode == 1u) {
+        uint16_t u = (uint16_t)s;
+        s = (int16_t)((u >> 8) | (u << 8));
+    }
+    return s;
+}
+
+static int16_t next_in_sample(tp_mem_t *m, uint32_t *t, uint32_t *avail, bool tone_mode)
+{
+    if (tone_mode) {
+        int16_t s = kTone8k[tone_idx];
+        tone_idx = (uint8_t)((tone_idx + 1u) % 18u);
+        return s;
+    }
+    if (*avail > 0u) {
+        int16_t s = m->pcm[(*t) & (PCM_RING - 1u)];
+        (*t)++;
+        (*avail)--;
+        return s;
+    }
+    return 0;
+}
+
+/* Runs in IRQ_TIMER6 (TIMER_PCM) context */
 static uint32_t tp_fifo_tick(void)
 {
     tp_mem_t *m = mem;
-    if (!running || !audio_en || pending_retune || !m || !primed) {
+    radio_tetrapol_audio_cfg_t cfg = acfg;
+    bool tone_mode = (cfg.mode == 2u);
+    uint32_t poll_us = cfg.poll_us ? cfg.poll_us : 200u;
+    uint32_t settle_us = cfg.settle_us ? cfg.settle_us : 200u;
+
+    if (!running || !audio_en || pending_retune || !m || (!primed && !tone_mode)) {
         fifo_settling = false;
         return IDLE_POLL_US;
     }
@@ -105,20 +157,21 @@ static uint32_t tp_fifo_tick(void)
     uint32_t t = pcm_tail;
     uint32_t n = pcm_head - t;
 
-    if (n < IN_PER_CHUNK && hang_left == 0u) {
+    if (!tone_mode && n < 32u && hang_left == 0u) {
         primed = false;
         fifo_settling = false;
         spk_off_req = true;
         upsamp_prev = 0;
+        upsamp_phase = 0u;
         return IDLE_POLL_US;
     }
 
     if (!fifo_settling) {
         if (!hrc_audio_prompt_room())
-            return POLL_US;
-        fifo_ready_at = hal_micros() + SETTLE_US;
+            return poll_us;
+        fifo_ready_at = hal_micros() + settle_us;
         fifo_settling = true;
-        return SETTLE_US;
+        return settle_us;
     }
 
     int32_t wait = (int32_t)(fifo_ready_at - hal_micros());
@@ -127,39 +180,57 @@ static uint32_t tp_fifo_tick(void)
 
     fifo_settling = false;
     if (!hrc_audio_prompt_room())
-        return POLL_US;
+        return poll_us;
+
+    /* Exact step in Q8: step = 256 / upsamp (256, 128, 85, 64) */
+    uint32_t up = cfg.upsamp;
+    if (up < 1u || up > 4u) up = 4u;
+    uint32_t step_q8 = (up == 3u) ? 85u : (256u / up);
+    bool zoh = (cfg.mode == 1u);
 
     int16_t out[PROMPT_CHUNK];
-    if (n >= IN_PER_CHUNK) {
+    if (tone_mode || n >= 32u) {
         int32_t prev = upsamp_prev;
-        for (uint32_t i = 0; i < IN_PER_CHUNK; i++) {
-            int32_t s = m->pcm[(t + i) & (PCM_RING - 1u)];
-            int32_t d = s - prev;
-            out[i * 4u + 0u] = (int16_t)(prev + (d >> 2));
-            out[i * 4u + 1u] = (int16_t)(prev + (d >> 1));
-            out[i * 4u + 2u] = (int16_t)(prev + ((d * 3) >> 2));
-            out[i * 4u + 3u] = (int16_t)s;
-            prev = s;
+        int32_t cur = prev;
+        uint32_t ph = upsamp_phase;
+        if (ph == 0u)
+            cur = next_in_sample(m, &t, &n, tone_mode);
+        for (uint32_t i = 0; i < PROMPT_CHUNK; i++) {
+            int32_t v;
+            if (zoh) {
+                v = cur;
+            } else {
+                v = prev + (((cur - prev) * (int32_t)ph) >> 8);
+            }
+            out[i] = apply_gain_fmt(v, cfg.gain_idx, cfg.byte_mode);
+            ph += step_q8;
+            if (ph >= 256u) {
+                ph -= 256u;
+                prev = cur;
+                cur = next_in_sample(m, &t, &n, tone_mode);
+            }
         }
         if (hrc_audio_prompt_push32(out)) {
-            upsamp_prev = prev;
-            pcm_tail = t + IN_PER_CHUNK;
-            hang_left = HANG_CHUNKS;
+            upsamp_prev = cur;
+            upsamp_phase = ph;
+            if (!tone_mode) {
+                pcm_tail = t;
+                hang_left = HANG_CHUNKS;
+            }
             fifo_pushes++;
         }
     } else {
-        /* Silence hang time to avoid amp clicks during brief gaps */
         int32_t prev = upsamp_prev;
         for (uint32_t i = 0; i < PROMPT_CHUNK; i++) {
             prev = (prev * 7) >> 3;
-            out[i] = (int16_t)prev;
+            out[i] = apply_gain_fmt(prev, 1u, cfg.byte_mode);
         }
         if (hrc_audio_prompt_push32(out)) {
             upsamp_prev = prev;
             hang_left--;
         }
     }
-    return POLL_US;
+    return poll_us;
 }
 
 static void start_prompt_timer(void)
@@ -203,7 +274,7 @@ static void on_audio(const int16_t pcm[TETRAPOL_FRAME_SAMPLES])
             pk = a;
     }
     last_pcm_peak = pk;
-    if (!audio_en)
+    if (!audio_en || acfg.mode == 2u)
         return;
     uint32_t h = pcm_head;
     if (PCM_RING - (h - pcm_tail) < TETRAPOL_FRAME_SAMPLES)
@@ -224,6 +295,7 @@ static void service_audio_route(void)
         spk_off_req = false;
         hang_left = 0u;
         upsamp_prev = 0;
+        upsamp_phase = 0u;
         pcm_head = pcm_tail = 0;
         if (routed)
             spk_route(false);
@@ -232,6 +304,14 @@ static void service_audio_route(void)
 
     if (!timer_on)
         start_prompt_timer();
+
+    if (acfg.mode == 2u) {
+        /* 440 Hz test tone mode: keep speaker routed continuously */
+        if (!routed)
+            spk_route(true);
+        primed = true;
+        return;
+    }
 
     if (spk_off_req) {
         spk_off_req = false;
@@ -243,6 +323,7 @@ static void service_audio_route(void)
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if ((pcm_head - pcm_tail) >= PCM_PRIME) {
             upsamp_prev = 0;
+            upsamp_phase = 0u;
             hang_left = HANG_CHUNKS;
             spk_route(true);
             __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -285,10 +366,12 @@ static void do_worker_retune(uint32_t hz, int forced_scr, bool is_follow)
     spk_off_req = false;
     hang_left = 0u;
     upsamp_prev = 0;
+    upsamp_phase = 0u;
     fifo_settling = false;
     head = tail = 0;
     pcm_head = pcm_tail = 0;
-    spk_route(false);
+    if (acfg.mode != 2u)
+        spk_route(false);
     wide_samples = 0u;
     wide_drops = 0u;
     hw_gaps = 0u;
@@ -365,7 +448,7 @@ bool radio_tetrapol_begin(uint32_t hz)
     hw_gaps = 0u;
     wide_peak = 0u;
     last_pcm_peak = 0u;
-    audio_en = false;       /* Press 3 to enable 32 kHz upsampled C7_PROMPT_FIFO audio */
+    audio_en = false;
     pending_retune = false;
     pending_hz = 0u;
     if (board.baseband == NULL || board.baseband->rx_wide_start == NULL) {
@@ -386,6 +469,8 @@ bool radio_tetrapol_begin(uint32_t hz)
     fifo_settling = false;
     hang_left = 0u;
     upsamp_prev = 0;
+    upsamp_phase = 0u;
+    tone_idx = 0u;
     worker_done = false;
     cur_hz = home_hz = hz ? hz : HZ_START;
 
@@ -429,6 +514,15 @@ void radio_tetrapol_select(uint32_t hz)
 void radio_tetrapol_set_audio(bool en)
 {
     audio_en = en;
+}
+
+void radio_tetrapol_set_audio_cfg(const radio_tetrapol_audio_cfg_t *cfg)
+{
+    if (!cfg)
+        return;
+    acfg = *cfg;
+    upsamp_phase = 0u;
+    fifo_settling = false;
 }
 
 void radio_tetrapol_end(void)

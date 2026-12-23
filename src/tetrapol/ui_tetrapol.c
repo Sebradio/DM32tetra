@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Tools > TETRAPOL: live status & tuning screen for Baofeng DM-32UV
-// (integer-only PAS 0001-2 + RP-CELP 6 kbps on HR_C7000 32 kHz wide discriminator).
+// Tools > TETRAPOL: live status & manual audio tuning screen for Baofeng DM-32UV
 #include "config.h"
 #if CONFIG_TETRAPOL
 #include <stdio.h>
@@ -19,13 +18,36 @@ static bool tp_skip_enc = true;
 static bool tp_audio = false;
 static uint8_t tp_plan = TETRAPOL_PLAN_INPT_10K;
 
+static uint8_t tp_settle_idx = 3u;  /* 200 us */
+static uint8_t tp_poll_idx = 1u;    /* 200 us */
+static const uint16_t kSettleVals[5] = { 20u, 60u, 120u, 200u, 350u };
+static const uint16_t kPollVals[4]   = { 150u, 200u, 300u, 500u };
+static const char *const kModes[3]   = { "LIN", "ZOH", "TON" };
+static const char *const kGains[4]   = { "0.5", "1", "2", "4" };
+static const char *const kBytes[3]   = { "LE", "BE", "INV" };
 static const char *const kPlanNames[TETRAPOL_PLAN_COUNT] = {
 	"INPT 10k", "UHF 12.5k", "400 12.5k"
+};
+
+static radio_tetrapol_audio_cfg_t tp_acfg = {
+	.upsamp    = 4u,
+	.mode      = 0u,
+	.settle_us = 200u,
+	.poll_us   = 200u,
+	.gain_idx  = 1u,
+	.byte_mode = 0u,
 };
 
 static uint32_t tp_step_hz(void)
 {
 	return (tp_plan == TETRAPOL_PLAN_INPT_10K) ? 10000u : 12500u;
+}
+
+static void tp_apply_acfg(void)
+{
+	tp_acfg.settle_us = kSettleVals[tp_settle_idx % 5u];
+	tp_acfg.poll_us   = kPollVals[tp_poll_idx % 4u];
+	radio_tetrapol_set_audio_cfg(&tp_acfg);
 }
 
 static void tp_enter(void)
@@ -38,6 +60,7 @@ static void tp_enter(void)
 	radio_tetrapol_set_follow(tp_follow);
 	radio_tetrapol_set_skip_enc(tp_skip_enc);
 	radio_tetrapol_set_band_plan(tp_plan);
+	tp_apply_acfg();
 }
 
 static void tp_draw(void)
@@ -55,7 +78,7 @@ static void tp_draw(void)
 			st.synced ? "SYNC" : (st.following ? "TCH" : "RX")) + 2;
 
 	uint32_t hz = st.activeFreqHz ? st.activeFreqHz : tp_hz;
-	snprintf(buf, sizeof buf, "%lu.%05lu MHz  %s",
+	snprintf(buf, sizeof buf, "%lu.%05lu %s",
 		 (unsigned long)(hz / 1000000u),
 		 (unsigned long)((hz % 1000000u) / 10u),
 		 kPlanNames[tp_plan % TETRAPOL_PLAN_COUNT]);
@@ -64,12 +87,22 @@ static void tp_draw(void)
 
 	snprintf(buf, sizeof buf, "SCR:%d %s %s",
 		 (int)st.scr,
-		 tp_follow ? "SUIV:ON" : "SUIV:OFF",
-		 tp_audio ? "AUD:ON" : "AUD:OFF");
+		 tp_follow ? "SUIV:ON" : "SUIV:OF",
+		 tp_audio ? "AUD:ON" : "AUD:OF");
 	gfx_text(sm, 0, y, buf, tp_audio ? ui_col.rx : ui_col.dim);
 	y += gap;
 
-	snprintf(buf, sizeof buf, "GRP:%u CH:%u %s",
+	snprintf(buf, sizeof buf, "x%u %s S%u P%u G%s %s",
+		 (unsigned)tp_acfg.upsamp,
+		 kModes[tp_acfg.mode % 3u],
+		 (unsigned)tp_acfg.settle_us,
+		 (unsigned)tp_acfg.poll_us,
+		 kGains[tp_acfg.gain_idx % 4u],
+		 kBytes[tp_acfg.byte_mode % 3u]);
+	gfx_text(sm, 0, y, buf, tp_acfg.mode == 2u ? ui_col.warn : ui_col.rx);
+	y += gap;
+
+	snprintf(buf, sizeof buf, "G:%u C:%u %s",
 		 (unsigned)st.activeGroup,
 		 (unsigned)st.activeChannel,
 		 st.encrypted ? "CHIFFRE" : (st.voiceActive ? "VOIX" : "VEILLE"));
@@ -79,21 +112,16 @@ static void tp_draw(void)
 	if (st.lastCaller[0] != '\0') {
 		tetrapolRfsiInfo_t info;
 		if (tetrapol_decodeRfsi(st.lastCaller, &info) && info.valid) {
-			snprintf(buf, sizeof buf, "%s %s", info.deptCode, info.fleet);
-			gfx_text(sm, 0, y, buf, ui_col.fg);
-			y += gap;
-			snprintf(buf, sizeof buf, "%s #%s", info.vehicle, info.unit);
+			snprintf(buf, sizeof buf, "%s %s #%s", info.deptCode, info.vehicle, info.unit);
 			gfx_text(sm, 0, y, buf, ui_col.rx);
-			y += gap;
 		} else {
 			snprintf(buf, sizeof buf, "ID: %s", st.lastCaller);
 			gfx_text(sm, 0, y, buf, ui_col.fg);
-			y += gap;
 		}
 	} else {
 		gfx_text(sm, 0, y, "ID: ---", ui_col.dim);
-		y += gap;
 	}
+	y += gap;
 
 	snprintf(buf, sizeof buf, "OK:%lu BAD:%lu V:%lu",
 		 (unsigned long)st.goodFrames,
@@ -104,18 +132,17 @@ static void tp_draw(void)
 
 	if (dg.err != 0u) {
 		static const char *const errs[5] = { "OK", "NO_BB", "NO_MEM", "NO_WIDE", "NO_TASK" };
-		snprintf(buf, sizeof buf, "ERR:%s  T:%lu", errs[dg.err < 5u ? dg.err : 0u], (unsigned long)st.tsduCount);
+		snprintf(buf, sizeof buf, "ERR:%s", errs[dg.err < 5u ? dg.err : 0u]);
 		gfx_text(sm, 0, y, buf, ui_col.warn);
 	} else {
-		snprintf(buf, sizeof buf, "PK:%u DR:%lu+%lu F:%lu",
-			 (unsigned)dg.wide_peak,
+		snprintf(buf, sizeof buf, "DR:%lu+%lu F:%lu",
 			 (unsigned long)dg.wide_drops,
 			 (unsigned long)dg.hw_gaps,
 			 (unsigned long)dg.fifo_pushes);
-		gfx_text(sm, 0, y, buf, dg.wide_samples ? ui_col.rx : ui_col.warn);
+		gfx_text(sm, 0, y, buf, (dg.wide_drops || dg.hw_gaps) ? ui_col.warn : ui_col.rx);
 	}
 
-	ui_draw_hint("U/D:Fr OK:Suiv 1:Pl 2:Ch 3:Aud", false);
+	ui_draw_hint("3:Aud 4:xN 5:Md 6:St 7:G 8:By 9:Pl", false);
 }
 
 static bool tp_key(const input_event_t *ev)
@@ -153,6 +180,42 @@ static bool tp_key(const input_event_t *ev)
 	if (ev->action == ACT_DIGIT_3) {
 		tp_audio = !tp_audio;
 		radio_tetrapol_set_audio(tp_audio);
+		ui_dirty();
+		return true;
+	}
+	if (ev->action == ACT_DIGIT_4) {
+		tp_acfg.upsamp = (uint8_t)((tp_acfg.upsamp % 4u) + 1u);
+		tp_apply_acfg();
+		ui_dirty();
+		return true;
+	}
+	if (ev->action == ACT_DIGIT_5) {
+		tp_acfg.mode = (uint8_t)((tp_acfg.mode + 1u) % 3u);
+		tp_apply_acfg();
+		ui_dirty();
+		return true;
+	}
+	if (ev->action == ACT_DIGIT_6) {
+		tp_settle_idx = (uint8_t)((tp_settle_idx + 1u) % 5u);
+		tp_apply_acfg();
+		ui_dirty();
+		return true;
+	}
+	if (ev->action == ACT_DIGIT_7) {
+		tp_acfg.gain_idx = (uint8_t)((tp_acfg.gain_idx + 1u) % 4u);
+		tp_apply_acfg();
+		ui_dirty();
+		return true;
+	}
+	if (ev->action == ACT_DIGIT_8) {
+		tp_acfg.byte_mode = (uint8_t)((tp_acfg.byte_mode + 1u) % 3u);
+		tp_apply_acfg();
+		ui_dirty();
+		return true;
+	}
+	if (ev->action == ACT_DIGIT_9) {
+		tp_poll_idx = (uint8_t)((tp_poll_idx + 1u) % 4u);
+		tp_apply_acfg();
 		ui_dirty();
 		return true;
 	}
